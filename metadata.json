@@ -1,0 +1,10 @@
+{
+  "name": "Groq Fluency Engine",
+  "description": "English language fluency learning app featuring interactive spaced repetition exercises for pattern recognition and progress tracking to keep learners engaged. As well as a speech analysis tool for upgrading basic speech to a C1/C2 level ",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
