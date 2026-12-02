@@ -1058,22 +1058,24 @@ async function startServer() {
       const registerInstruction = focusCustom
         ? `Create 3 distinct native alternatives:
 1. Variant 1 MUST strictly match the user's selected setting: Formality="${formality}", Directness="${directness}", Intent="${intent}". Give it an accurate registerLabel (e.g. "${formality} · ${directness}").
-2. Variant 2 MUST show a contrasting higher-diplomacy or executive register.
-3. Variant 3 MUST show a contrasting warm casual / everyday peer register.`
-        : `Create 3 contrasting social-register native alternatives so the learner can compare how tone changes across relationships:
-1. "Diplomatic / Executive" (Formality: "Formal", Directness: "Diplomatic", Intent: "${intent}")
-2. "Natural Professional" (Formality: "Professional", Directness: "Neutral", Intent: "${intent}")
-3. "Warm Casual" (Formality: "Casual", Directness: "Direct", Intent: "${intent}")`;
+2. Variant 2 MUST show a contrasting polite/tactful register (for elders, teachers, leaders, or formal moments).
+3. Variant 3 MUST show a contrasting warm everyday register (for friends, family, or casual chats).`
+        : `Create 3 contrasting social-register native alternatives across everyday life, school, and work so the learner can compare how tone changes across relationships:
+1. "Polite & Tactful" (Formality: "Formal", Directness: "Diplomatic", Intent: "${intent}") — respectful for teachers, elders, leaders, or delicate moments
+2. "Clear & Respectful" (Formality: "Professional", Directness: "Neutral", Intent: "${intent}") — poised for school, teamwork, community, or work
+3. "Warm & Everyday" (Formality: "Casual", Directness: "Direct", Intent: "${intent}") — relaxed, authentic with friends and family`;
 
-      const prompt = `You are an elite American English pragmatics, prosody, and C1/C2 fluency coach.
+      const prompt = `You are an elite American English pragmatics, prosody, and C1/C2 fluency coach serving learners of all ages (teens, students, everyday speakers, and working adults).
 A learner wants to express this rough or basic thought more naturally:
 ORIGINAL PHRASE: "${String(original).trim()}"
 
 ${registerInstruction}
 
+Match contextExamples and memoryPrompt naturally to the phrase's real-life domain (do NOT force a corporate/office scenario if the phrase is everyday, social, or school-related).
+
 Return ONLY a raw JSON object (no markdown fences) with:
 - "originalDiagnosis": 1 concise plain-English sentence explaining why the original phrase sounds overly blunt, textbook, or non-native.
-- "memoryPrompt": 1 warm, specific question asking the learner to connect this phrase to a real moment in their life (e.g., "Think of a recent meeting where someone pushed an unrealistic deadline—who were you talking to?").
+- "memoryPrompt": 1 warm, specific question asking the learner to connect this phrase to a real moment in their life (e.g., "Think of a time someone suggested a plan you weren't sure about—who were you talking to?").
 - "variants": an array of exactly 3 objects, each with:
   - "id": short slug ("v1", "v2", "v3")
   - "registerLabel": concise 2-3 word label
@@ -1614,14 +1616,15 @@ Return ONLY a raw JSON object (no markdown fences) with:
 
       if (mode === "context-cloze") {
         const coreHint = phrase.coreChunk || phrase.target;
-        const prompt = `Create a fresh, realistic workplace or everyday sentence (DIFFERENT from the learner's original wording) that naturally uses the core expression from:
+        const prompt = `Create a fresh, realistic everyday, school, or workplace sentence (matching the register and topic of the phrase, and DIFFERENT from the learner's original wording) that naturally uses the core expression from:
 Target Phrase: "${phrase.target}"
 Core Chunk: "${coreHint}"
 Register: ${phrase.formality || "Professional"}, ${phrase.directness || "Neutral"}
 
+Use gender-neutral names if any name is mentioned (e.g. Alex, Jordan, Sam, Taylor).
 Replace ONLY the core idiom/expression in that new sentence with "_____" so the learner must recall the pattern in a new context.
 Return ONLY raw JSON:
-- "setting": 2-4 word context label (e.g. "Budget Review Call")
+- "setting": 2-4 word context label matching the phrase's domain (e.g. "Weekend Trip Plan", "Group Project Chat", or "Team Check-in")
 - "sentenceWithBlank": the fresh sentence containing "_____"
 - "answerChunk": the exact words that fill the blank (concise 2-6 word chunk)
 - "hint": a short 3-6 word semantic hint (NOT giving away the answer words)
@@ -1649,7 +1652,7 @@ Return ONLY raw JSON:
       }
 
       // Default: pragmatic-fit
-      const prompt = `Create a realistic 2-sentence social or workplace mini-scenario where the best response uses the target C1/C2 phrase (or its core register & expression):
+      const prompt = `Create a realistic 2-sentence mini-scenario matching the phrase's register and topic (Casual -> everyday friends, family, or social life; Formal/Professional -> school, community, or workplace; use ONLY gender-neutral names like Alex, Jordan, Sam, Taylor and no gendered pronouns) where the best response uses the target C1/C2 phrase:
 Original blunt thought: "${phrase.original || ""}"
 Target Native Phrase: "${phrase.target}"
 Register: ${phrase.formality || "Professional"} · ${phrase.directness || "Neutral"}
@@ -1930,28 +1933,38 @@ Return ONLY a raw JSON object (no markdown fences):
     }
 
     try {
-      const { phrases, situation = "Strategic Planning Session", type = "Professional", model } = req.body;
+      const { phrases, situation = "Catching up with an old friend", type = "Everyday", model } = req.body;
       if (!phrases || !Array.isArray(phrases) || phrases.length === 0) {
         return res.status(400).json({ error: "Select at least 1 saved phrase to build a dialogue." });
       }
 
       const targetItems = phrases.slice(0, 6).map((p: any, i: number) => `${i + 1}. "${p.target}"`).join("\n");
+      const isNonCorporate = type === "Everyday" || type === "Casual" || type === "School & Campus";
 
       const prompt = `Write a vivid, realistic two-person conversation in American English (${type} setting: ${situation}) that weaves ALL of these target phrases smoothly and naturally into the dialogue:
 ${targetItems}
 
-Make sure Speaker A initiates naturally and Speaker B (the learner's roleplay seat!) gets to deliver the majority of the target phrases naturally in response, with 8 to 10 total turns alternating A -> B -> A -> B...
+CRITICAL RULES:
+1. GENDER-NEUTRAL ROLES ONLY: Use ONLY gender-neutral names (e.g. Alex, Jordan, Sam, Taylor, Casey, Riley, Morgan, Jamie) and gender-neutral labels (e.g. "Alex (Cousin)", "Sam (Close Friend)", "Jordan (Classmate)", "Taylor (Neighbor)", "Casey (Teammate)", "You"). NEVER use gendered titles (no Aunt, Uncle, Mom, Dad, Mr., Ms., Brother, Sister) and NEVER use gendered pronouns (he, she, him, her, his, hers) when referring to Speaker A or Speaker B, because the audio voices are chosen dynamically.
+2. SETTING-APPROPRIATE IDENTITIES: ${
+        isNonCorporate
+          ? `Because this is an ${type} setting, NEVER give either speaker a corporate job title (NO "Marketing Director", "Software Engineer", "Manager", "VP", etc.). Keep roles grounded in the scene (e.g. "Alex (Cousin)", "You", "Jordan (Classmate)", "Sam (Friend)").`
+          : `Keep roles realistic for "${situation}" (e.g. "Alex (Team Lead)", "You (Colleague)").`
+      }
+3. NATURAL PHRASE WEAVING: Make the conversation flow like real life. If a target phrase leans slightly formal or work-oriented inside a casual scene, frame it naturally (e.g. quoting a text you sent or sharing advice) rather than reciting an out-of-place office memo at dinner.
+
+Make sure Speaker A initiates naturally and Speaker B (the learner's roleplay seat) gets to deliver the majority of the target phrases naturally in response, with 8 to 10 total turns alternating A -> B -> A -> B...
 
 Return ONLY a raw JSON object (no markdown fences):
 - "title": short engaging scene title (3-7 words)
 - "settingBrief": 1-2 sentences setting the scene & social dynamic
-- "speakerARole": e.g. "Alex (Product Lead)"
-- "speakerBRole": e.g. "You (Senior Partner)"
+- "speakerARole": gender-neutral role label fitting the scene (e.g. "Alex (Friend)" or "Jordan (Classmate)")
+- "speakerBRole": gender-neutral role label for the learner (e.g. "You" or "You (Teammate)")
 - "turns": array of 8-10 objects in order, each with:
   - "speaker": "A" | "B"
   - "text": natural spoken dialogue line (1-3 sentences)
   - "targetUsed": exact target phrase string from the list if used in this turn, otherwise ""
-  - "deliveryHint": short 2-5 word cue (e.g. "Warm, unhurried", "Pause before pushing back")`;
+  - "deliveryHint": short 2-5 word cue (e.g. "Warm, unhurried", "Playful, relaxed")`;
 
       const { content, modelUsed } = await runChatCompletion({
         groq,

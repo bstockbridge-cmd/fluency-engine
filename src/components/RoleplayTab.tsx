@@ -20,7 +20,7 @@ import {
   RoleplayEvaluation,
   TtsAudioResult,
 } from "../types/fluency";
-import { CASUAL_SITUATIONS, PROFESSIONAL_SITUATIONS } from "../data/fluencyData";
+import { CASUAL_SITUATIONS, PROFESSIONAL_SITUATIONS, SCHOOL_SITUATIONS } from "../data/fluencyData";
 import { downloadFile, generateProsodyStudioJson } from "../utils/clipboard";
 import {
   evaluateRoleplayTurn,
@@ -50,8 +50,8 @@ export const RoleplayTab: React.FC<RoleplayTabProps> = ({
   onGoToLab,
   onNotify,
 }) => {
-  const [conversationType, setConversationType] = useState<"Professional" | "Casual">("Professional");
-  const [situation, setSituation] = useState<string>(PROFESSIONAL_SITUATIONS[0]);
+  const [conversationType, setConversationType] = useState<"Everyday" | "School & Campus" | "Work & Career">("Everyday");
+  const [situation, setSituation] = useState<string>(CASUAL_SITUATIONS[0]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [generating, setGenerating] = useState(false);
 
@@ -356,14 +356,21 @@ export const RoleplayTab: React.FC<RoleplayTabProps> = ({
             <select
               value={conversationType}
               onChange={(e) => {
-                const next = e.target.value as "Professional" | "Casual";
+                const next = e.target.value as "Everyday" | "School & Campus" | "Work & Career";
                 setConversationType(next);
-                setSituation(next === "Professional" ? PROFESSIONAL_SITUATIONS[0] : CASUAL_SITUATIONS[0]);
+                setSituation(
+                  next === "Everyday"
+                    ? CASUAL_SITUATIONS[0]
+                    : next === "School & Campus"
+                      ? SCHOOL_SITUATIONS[0]
+                      : PROFESSIONAL_SITUATIONS[0]
+                );
               }}
               className="bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2.5 text-sm text-neutral-100 focus:outline-none focus:border-yellow-400"
             >
-              <option value="Professional">Professional</option>
-              <option value="Casual">Casual</option>
+              <option value="Everyday">Everyday &amp; Social</option>
+              <option value="School & Campus">School &amp; Campus</option>
+              <option value="Work & Career">Work &amp; Career</option>
             </select>
 
             <select
@@ -371,7 +378,12 @@ export const RoleplayTab: React.FC<RoleplayTabProps> = ({
               onChange={(e) => setSituation(e.target.value)}
               className="bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2.5 text-sm text-neutral-100 focus:outline-none focus:border-yellow-400"
             >
-              {(conversationType === "Professional" ? PROFESSIONAL_SITUATIONS : CASUAL_SITUATIONS).map((s) => (
+              {(conversationType === "Everyday"
+                ? CASUAL_SITUATIONS
+                : conversationType === "School & Campus"
+                  ? SCHOOL_SITUATIONS
+                  : PROFESSIONAL_SITUATIONS
+              ).map((s) => (
                 <option key={s} value={s}>
                   {s}
                 </option>

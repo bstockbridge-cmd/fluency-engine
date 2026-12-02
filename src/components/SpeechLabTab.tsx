@@ -40,7 +40,7 @@ export const SpeechLabTab: React.FC<SpeechLabTabProps> = ({
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
   const [speakingTopic, setSpeakingTopic] = useState<string>("");
-  const [speechStyle, setSpeechStyle] = useState<string>("Business Casual");
+  const [speechStyle, setSpeechStyle] = useState<string>("Polite & Clear (School / Work)");
   const [transcript, setTranscript] = useState<string>("");
   const [analyzing, setAnalyzing] = useState<boolean>(false);
   const [analysis, setAnalysis] = useState<SpeechAnalysisResponse | null>(null);
@@ -317,11 +317,11 @@ export const SpeechLabTab: React.FC<SpeechLabTabProps> = ({
             <select
               value={speechStyle}
               onChange={(e) => setSpeechStyle(e.target.value)}
-              className="sm:w-52 bg-neutral-950 border border-neutral-800 rounded-xl px-4 py-3 text-sm text-neutral-100 focus:outline-none focus:border-yellow-400"
+              className="sm:w-64 bg-neutral-950 border border-neutral-800 rounded-xl px-4 py-3 text-sm text-neutral-100 focus:outline-none focus:border-yellow-400"
             >
-              <option value="Casual">Casual</option>
-              <option value="Business Casual">Business Casual</option>
-              <option value="Business Formal">Business Formal</option>
+              <option value="Everyday Casual">Everyday Casual (Friends / Family)</option>
+              <option value="Polite & Clear (School / Work)">Polite &amp; Clear (School / Work)</option>
+              <option value="Formal & Diplomatic">Formal &amp; Diplomatic</option>
             </select>
             <button
               type="button"

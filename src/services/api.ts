@@ -217,7 +217,7 @@ export async function analyzeSpeech(payload: {
 export async function generateDialogue(payload: {
   phrases: PhraseEntry[];
   situation: string;
-  type: "Professional" | "Casual";
+  type: "Everyday" | "School & Campus" | "Work & Career" | "Professional" | "Casual";
   model?: string;
 }): Promise<GeneratedDialogue> {
   const res = await fetch("/api/generate-dialogue", {
