@@ -1,231 +1,1746 @@
 import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
-import Groq from "groq-sdk";
+import Groq, { toFile } from "groq-sdk";
+import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 
 dotenv.config();
 
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+const ALLOWED_TEXT_MODELS = [
+  "openai/gpt-oss-120b",
+  "qwen/qwen3.8-27b",
+  "openai/gpt-oss-20b",
+] as const;
+
+type GroqTextModelId = (typeof ALLOWED_TEXT_MODELS)[number];
+
+const DEFAULT_TEXT_MODEL: GroqTextModelId = ALLOWED_TEXT_MODELS.includes(
+  process.env.GROQ_MODEL as GroqTextModelId
+)
+  ? (process.env.GROQ_MODEL as GroqTextModelId)
+  : "openai/gpt-oss-120b";
+
+const VISION_MODEL = "qwen/qwen3.8-27b";
+const STT_PRIMARY_MODEL = "whisper-large-v3-turbo";
+const STT_FALLBACK_MODEL = "whisper-large-v3";
+const TTS_MODEL = "canopylabs/orpheus-v1-english";
+const GEMINI_TTS_MODELS = [
+  "gemini-3.8-flash-tts",
+  "gemini-3.8-flash-lite-tts",
+  "gemini-2.5-flash-preview-tts",
+] as const;
+
+const ORPHEUS_VOICES = ["troy", "autumn", "diana", "hannah", "austin", "daniel"] as const;
+const GEMINI_VOICES = [
+  "Charon",
+  "Kore",
+  "Aoede",
+  "Leda",
+  "Puck",
+  "Orus",
+  "Fenrir",
+  "Zephyr",
+] as const;
+
+const GEMINI_VOICE_MAP: Record<string, string> = {
+  troy: "Charon",
+  autumn: "Kore",
+  diana: "Aoede",
+  hannah: "Leda",
+  austin: "Puck",
+  daniel: "Orus",
+};
+
+function resolveGeminiVoice(voice: unknown): string {
+  const raw = String(voice || "").trim();
+  const direct = GEMINI_VOICES.find((v) => v.toLowerCase() === raw.toLowerCase());
+  if (direct) return direct;
+  return GEMINI_VOICE_MAP[raw.toLowerCase()] || "Charon";
+}
+
+function resolveOrpheusVoice(voice: unknown): string {
+  const raw = String(voice || "").trim().toLowerCase();
+  const direct = ORPHEUS_VOICES.find((v) => v === raw);
+  if (direct) return direct;
+  const reverse = Object.entries(GEMINI_VOICE_MAP).find(([, g]) => g.toLowerCase() === raw);
+  if (reverse) return reverse[0];
+  if (raw === "fenrir") return "daniel";
+  if (raw === "zephyr") return "diana";
+  return "troy";
+}
+
+function isAiConfigured(): boolean {
+  const key = process.env.GROQ_API_KEY?.trim();
+  return Boolean(key && key !== "MY_GROQ_API_KEY");
+}
+
+function getGroqClient(): Groq | null {
+  if (!isAiConfigured()) return null;
+  return new Groq({ apiKey: process.env.GROQ_API_KEY!.trim() });
+}
+
+function isGeminiConfigured(): boolean {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  return Boolean(key && key !== "MY_GEMINI_API_KEY");
+}
+
+function getGeminiClient(): GoogleGenAI | null {
+  if (!isGeminiConfigured()) return null;
+  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY!.trim() });
+}
+
+function stripThinkTags(text: string): string {
+  return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+}
+
+function extractJson<T>(rawText: string): T {
+  const cleaned = stripThinkTags(rawText)
+    .replace(/```json/gi, "")
+    .replace(/```/g, "")
+    .trim();
+
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const firstBracket = cleaned.indexOf("[");
+    const firstBrace = cleaned.indexOf("{");
+    let start = -1;
+    let end = -1;
+
+    if (firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace)) {
+      start = firstBracket;
+      end = cleaned.lastIndexOf("]");
+    } else if (firstBrace !== -1) {
+      start = firstBrace;
+      end = cleaned.lastIndexOf("}");
+    }
+
+    if (start !== -1 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1)) as T;
+    }
+
+    throw new Error("Could not extract valid JSON from AI response");
+  }
+}
+
+function resolveModel(requested?: string): GroqTextModelId {
+  if (requested && ALLOWED_TEXT_MODELS.includes(requested as GroqTextModelId)) {
+    return requested as GroqTextModelId;
+  }
+  return DEFAULT_TEXT_MODEL;
+}
+
+async function runChatCompletion(params: {
+  groq: Groq;
+  model?: string;
+  messages: Array<{ role: "system" | "user" | "assistant"; content: any }>;
+  temperature?: number;
+  max_tokens?: number;
+}): Promise<{ content: string; modelUsed: string }> {
+  const primary = resolveModel(params.model);
+  const chain: GroqTextModelId[] = [
+    primary,
+    ...ALLOWED_TEXT_MODELS.filter((m) => m !== primary),
+  ];
+
+  let lastError: any = null;
+  for (const candidate of chain) {
+    try {
+      const response = await params.groq.chat.completions.create({
+        model: candidate,
+        messages: params.messages,
+        temperature: params.temperature ?? 0.7,
+        max_tokens: params.max_tokens ?? 4096,
+      });
+      const content = response.choices[0]?.message?.content || "";
+      return { content, modelUsed: candidate };
+    } catch (err: any) {
+      lastError = err;
+      const status = Number(err?.status || 0);
+      const isRetryable = status === 429 || status === 404 || status === 503 || status === 502;
+      if (!isRetryable) throw err;
+      console.warn(`Model ${candidate} returned ${status}, trying fallback...`);
+    }
+  }
+  throw lastError || new Error("All Groq text models failed");
+}
+
+function handleAiError(res: express.Response, error: any, fallbackMessage: string) {
+  console.error(fallbackMessage, error);
+  const status = typeof error?.status === "number" ? error.status : 500;
+  const message = error?.error?.message || error?.message || fallbackMessage;
+  return res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
+}
+
+function buildMediaUrls(coreChunk: string, fallbackPhrase: string): {
+  coreChunk: string;
+  youtubeUrl: string;
+  youglishUrl: string;
+} {
+  const cleanedChunk = String(coreChunk || fallbackPhrase || "")
+    .replace(/["`*‿/]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const cleanYouglish = cleanedChunk.replace(/[.,?!;:]/g, "").trim();
+  return {
+    coreChunk: cleanedChunk,
+    youtubeUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(
+      `"${cleanedChunk}" English phrase`
+    )}`,
+    youglishUrl: `https://youglish.com/pronounce/${encodeURIComponent(cleanYouglish)}/english/us`,
+  };
+}
+
+// ---------- Orpheus TTS Chunking, Live-Header Rate Pacer, LRU Cache & WAV Concatenation ----------
+
+const ORPHEUS_MAX_RPM = Math.max(1, Number(process.env.GROQ_TTS_RPM) || 8);
+const ORPHEUS_MAX_TPM = Math.max(100, Number(process.env.GROQ_TTS_TPM) || 1050);
+const ORPHEUS_WINDOW_MS = 61_000;
+const ORPHEUS_MAX_WAIT_MS = 22_000;
+const ORPHEUS_CACHE_MAX = 250;
+
+const orpheusCache = new Map<string, Buffer>();
+const orpheusWindow: Array<{ ts: number; tokens: number }> = [];
+let orpheusQueue: Promise<unknown> = Promise.resolve();
+
+let liveRemainingTokens: number | null = null;
+let liveRemainingRequests: number | null = null;
+let liveResetAtMs = 0;
+
+class OrpheusCooldownError extends Error {
+  status = 429;
+  retryAfterSec: number;
+  constructor(retryAfterSec: number) {
+    const mins = Math.floor(retryAfterSec / 60);
+    const secs = retryAfterSec % 60;
+    const waitLabel = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+    super(`Groq Orpheus quota reached (ready again in ~${waitLabel}).`);
+    this.retryAfterSec = retryAfterSec;
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function estimateOrpheusTokens(text: string): number {
+  return Math.ceil(text.length * 0.72) + 25;
+}
+
+function parseGroqDurationMs(raw: string | null): number {
+  if (!raw) return 0;
+  const s = raw.trim().toLowerCase();
+  if (/^\d+(\.\d+)?$/.test(s)) return Math.round(Number(s) * 1000);
+
+  let totalMs = 0;
+  const minMatch = s.match(/(\d+(?:\.\d+)?)m(?!s)/);
+  const secMatch = s.match(/(\d+(?:\.\d+)?)s/);
+  const msMatch = s.match(/(\d+(?:\.\d+)?)ms/);
+  if (minMatch) totalMs += Number(minMatch[1]) * 60_000;
+  if (secMatch) totalMs += Number(secMatch[1]) * 1000;
+  if (msMatch) totalMs += Number(msMatch[1]);
+  return Math.round(totalMs);
+}
+
+function formatReadableWait(ms: number): string {
+  const totalSec = Math.max(1, Math.ceil(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
+function updateLiveRateHeaders(headers: Headers | undefined) {
+  if (!headers) return;
+  const remTok = headers.get("x-ratelimit-remaining-tokens");
+  const remReq = headers.get("x-ratelimit-remaining-requests");
+  const resetTok = parseGroqDurationMs(headers.get("x-ratelimit-reset-tokens"));
+  const resetReq = parseGroqDurationMs(headers.get("x-ratelimit-reset-requests"));
+
+  if (remTok !== null && !Number.isNaN(Number(remTok))) {
+    liveRemainingTokens = Number(remTok);
+  }
+  if (remReq !== null && !Number.isNaN(Number(remReq))) {
+    liveRemainingRequests = Number(remReq);
+  }
+  const maxReset = Math.max(resetTok, resetReq);
+  if (maxReset > 0) {
+    liveResetAtMs = Date.now() + maxReset;
+  }
+}
+
+function enqueueOrpheus<T>(fn: () => Promise<T>): Promise<T> {
+  const run = orpheusQueue.then(fn, fn);
+  orpheusQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function waitForOrpheusBudget(tokensNeeded: number): Promise<void> {
+  while (true) {
+    const now = Date.now();
+
+    if (liveResetAtMs > 0 && now >= liveResetAtMs) {
+      liveRemainingTokens = null;
+      liveRemainingRequests = null;
+      liveResetAtMs = 0;
+    }
+
+    if (
+      liveResetAtMs > now &&
+      ((liveRemainingTokens !== null && liveRemainingTokens < tokensNeeded) ||
+        (liveRemainingRequests !== null && liveRemainingRequests <= 0))
+    ) {
+      const waitMs = liveResetAtMs - now + 250;
+      if (waitMs > ORPHEUS_MAX_WAIT_MS) {
+        throw new OrpheusCooldownError(Math.ceil(waitMs / 1000));
+      }
+      await sleep(waitMs);
+      continue;
+    }
+
+    while (orpheusWindow.length > 0 && now - orpheusWindow[0].ts >= ORPHEUS_WINDOW_MS) {
+      orpheusWindow.shift();
+    }
+    const usedTokens = orpheusWindow.reduce((sum, item) => sum + item.tokens, 0);
+    const rpmFull = orpheusWindow.length >= ORPHEUS_MAX_RPM;
+    const tpmFull = orpheusWindow.length > 0 && usedTokens + tokensNeeded > ORPHEUS_MAX_TPM;
+
+    if (!rpmFull && !tpmFull) {
+      orpheusWindow.push({ ts: now, tokens: tokensNeeded });
+      return;
+    }
+
+    const oldestTs = orpheusWindow[0]?.ts ?? now;
+    const waitMs = Math.max(250, oldestTs + ORPHEUS_WINDOW_MS - now + 150);
+    if (waitMs > ORPHEUS_MAX_WAIT_MS) {
+      throw new OrpheusCooldownError(Math.ceil(waitMs / 1000));
+    }
+    await sleep(waitMs);
+  }
+}
+
+async function synthesizeOrpheusChunkWithRetry(
+  groq: Groq,
+  voice: string,
+  text: string
+): Promise<{ buf: Buffer; cacheHit: boolean }> {
+  const cacheKey = `${voice}::${text}`;
+  const cached = orpheusCache.get(cacheKey);
+  if (cached) {
+    orpheusCache.delete(cacheKey);
+    orpheusCache.set(cacheKey, cached);
+    return { buf: cached, cacheHit: true };
+  }
+
+  return enqueueOrpheus(async () => {
+    const rechecked = orpheusCache.get(cacheKey);
+    if (rechecked) {
+      orpheusCache.delete(cacheKey);
+      orpheusCache.set(cacheKey, rechecked);
+      return { buf: rechecked, cacheHit: true };
+    }
+
+    const tokensNeeded = estimateOrpheusTokens(text);
+    const fallbackDelays = [3000, 8000];
+
+    for (let attempt = 0; attempt <= fallbackDelays.length; attempt++) {
+      await waitForOrpheusBudget(tokensNeeded);
+      try {
+        const audioRes = await groq.audio.speech.create({
+          model: TTS_MODEL,
+          voice,
+          input: text,
+          response_format: "wav",
+        });
+        updateLiveRateHeaders(audioRes.headers);
+        const buf = Buffer.from(await audioRes.arrayBuffer());
+        orpheusCache.set(cacheKey, buf);
+        if (orpheusCache.size > ORPHEUS_CACHE_MAX) {
+          const firstKey = orpheusCache.keys().next().value;
+          if (firstKey !== undefined) orpheusCache.delete(firstKey);
+        }
+        return { buf, cacheHit: false };
+      } catch (err: any) {
+        const status = Number(err?.status || 0);
+        if (status === 429) {
+          const retryMs = parseGroqDurationMs(err?.headers?.get?.("retry-after"));
+          const waitMs = retryMs > 0 ? retryMs + 300 : fallbackDelays[attempt] ?? 30_000;
+
+          if (waitMs > ORPHEUS_MAX_WAIT_MS || attempt >= fallbackDelays.length) {
+            liveResetAtMs = Date.now() + waitMs;
+            liveRemainingTokens = 0;
+            throw new OrpheusCooldownError(Math.ceil(waitMs / 1000));
+          }
+
+          console.warn(`Orpheus 429 on chunk; waiting ${formatReadableWait(waitMs)} before retry ${attempt + 1}`);
+          await sleep(waitMs);
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw new OrpheusCooldownError(60);
+  });
+}
+
+interface TtsSegment {
+  text: string;
+  pauseAfterMs: number;
+}
+
+function cleanSpeechTextForOrpheus(rawText: string): string {
+  return rawText
+    .replace(/‿/g, " ")
+    .replace(/\s*\/\s*/g, "... ")
+    .replace(/\*\*/g, "")
+    .replace(/\[(PAUSE|BREATHE)\]/gi, " ... ")
+    .replace(/\[(EMPHASIS|SLOW DOWN|SMILE)\]/gi, " ")
+    .replace(/\s+\.\.\.\s+/g, "... ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function splitTextForOrpheus(rawText: string, maxChars = 195, pauseAfterMs = 70): TtsSegment[] {
+  const normalized = cleanSpeechTextForOrpheus(rawText);
+  if (!normalized) return [];
+
+  const sentences = normalized.match(/[^.!?]+[.!?]*\s*/g) || [normalized];
+  const packed: string[] = [];
+
+  for (const rawSentence of sentences) {
+    const sentence = rawSentence.trim();
+    if (!sentence) continue;
+
+    if (sentence.length <= maxChars) {
+      const prev = packed[packed.length - 1];
+      if (prev && prev.length + 1 + sentence.length <= maxChars) {
+        packed[packed.length - 1] = `${prev} ${sentence}`;
+      } else {
+        packed.push(sentence);
+      }
+    } else {
+      const clauses = sentence.split(/(?<=[,;:\u2014])\s+/);
+      for (const clause of clauses) {
+        if (clause.length <= maxChars) {
+          const prev = packed[packed.length - 1];
+          if (prev && prev.length + 1 + clause.length <= maxChars) {
+            packed[packed.length - 1] = `${prev} ${clause}`;
+          } else {
+            packed.push(clause);
+          }
+        } else {
+          const words = clause.split(/\s+/);
+          let current = "";
+          for (const w of words) {
+            if (!current) {
+              current = w.slice(0, maxChars);
+            } else if (current.length + 1 + w.length <= maxChars) {
+              current += ` ${w}`;
+            } else {
+              packed.push(current);
+              current = w.slice(0, maxChars);
+            }
+          }
+          if (current) packed.push(current);
+        }
+      }
+    }
+  }
+
+  return packed.map((txt) => ({ text: txt, pauseAfterMs }));
+}
+
+function parseWavChunks(buf: Buffer): {
+  fmtChunk: Buffer;
+  dataChunk: Buffer;
+  sampleRate: number;
+  numChannels: number;
+  bitsPerSample: number;
+} {
+  if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") {
+    throw new Error("Invalid WAV audio returned from TTS");
+  }
+
+  let offset = 12;
+  let fmtChunk: Buffer | null = null;
+  let dataChunk: Buffer | null = null;
+  let sampleRate = 24000;
+  let numChannels = 1;
+  let bitsPerSample = 16;
+
+  while (offset + 8 <= buf.length) {
+    const id = buf.toString("ascii", offset, offset + 4);
+    const size = buf.readUInt32LE(offset + 4);
+    const bodyStart = offset + 8;
+    const bodyEnd = Math.min(buf.length, bodyStart + size);
+
+    if (id === "fmt ") {
+      fmtChunk = buf.subarray(bodyStart, bodyEnd);
+      if (fmtChunk.length >= 16) {
+        numChannels = fmtChunk.readUInt16LE(2);
+        sampleRate = fmtChunk.readUInt32LE(4);
+        bitsPerSample = fmtChunk.readUInt16LE(14);
+      }
+    } else if (id === "data") {
+      dataChunk = buf.subarray(bodyStart, bodyEnd);
+    }
+
+    offset = bodyStart + size + (size % 2);
+  }
+
+  if (!fmtChunk || !dataChunk) {
+    throw new Error("Missing fmt/data chunk in WAV response");
+  }
+
+  return { fmtChunk, dataChunk, sampleRate, numChannels, bitsPerSample };
+}
+
+function buildMergedWav(parts: Array<{ buf: Buffer; pauseAfterMs: number }>): Buffer {
+  if (parts.length === 0) return Buffer.alloc(0);
+  if (parts.length === 1 && parts[0].pauseAfterMs <= 80) {
+    return parts[0].buf;
+  }
+
+  const parsed = parts.map((p) => ({
+    ...parseWavChunks(p.buf),
+    pauseAfterMs: p.pauseAfterMs,
+  }));
+
+  const { fmtChunk, sampleRate, numChannels, bitsPerSample } = parsed[0];
+  const bytesPerSample = Math.max(1, Math.floor(bitsPerSample / 8));
+  const blockAlign = numChannels * bytesPerSample;
+
+  const pcmBuffers: Buffer[] = [];
+  for (let i = 0; i < parsed.length; i++) {
+    pcmBuffers.push(parsed[i].dataChunk);
+    if (i < parsed.length - 1 && parsed[i].pauseAfterMs > 0) {
+      const frames = Math.round((sampleRate * parsed[i].pauseAfterMs) / 1000);
+      pcmBuffers.push(Buffer.alloc(frames * blockAlign));
+    }
+  }
+
+  const totalPcmLength = pcmBuffers.reduce((acc, b) => acc + b.length, 0);
+  const header = Buffer.alloc(20 + fmtChunk.length);
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(12 + fmtChunk.length + 8 + totalPcmLength, 4);
+  header.write("WAVE", 8, "ascii");
+  header.write("fmt ", 12, "ascii");
+  header.writeUInt32LE(fmtChunk.length, 16);
+  fmtChunk.copy(header, 20);
+
+  const dataHeader = Buffer.alloc(8);
+  dataHeader.write("data", 0, "ascii");
+  dataHeader.writeUInt32LE(totalPcmLength, 4);
+
+  return Buffer.concat([header, dataHeader, ...pcmBuffers]);
+}
+
+// ---------- Gemini 3.8 Flash TTS Engine ----------
+
+const GEMINI_TTS_CACHE_MAX = 80;
+const geminiTtsCache = new Map<string, { wav: Buffer; modelUsed: string }>();
+
+function pcmToWavBuffer(pcmBuffer: Buffer, sampleRate = 24000): Buffer {
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const dataSize = pcmBuffer.length;
+
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write("WAVE", 8, "ascii");
+  header.write("fmt ", 12, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36, "ascii");
+  header.writeUInt32LE(dataSize, 40);
+
+  return Buffer.concat([header, pcmBuffer]);
+}
+
+async function synthesizeWithGeminiTts(
+  text: string,
+  voice: string,
+  audition = false,
+  speedHint: "normal" | "slow" = "normal"
+): Promise<{ wav: Buffer; cacheHit: boolean; modelUsed: string }> {
+  const gemini = getGeminiClient();
+  if (!gemini) {
+    throw new Error("GEMINI_API_KEY is not configured for Gemini TTS.");
+  }
+
+  const geminiVoice = resolveGeminiVoice(voice);
+  const spokenScript = text
+    .replace(/‿/g, " ")
+    .replace(/\s*\/\s*/g, " [short pause] ")
+    .replace(/\*\*/g, "")
+    .replace(/\[(PAUSE|BREATHE)\]/gi, " [short pause] ")
+    .replace(/\[SLOW DOWN\]/gi, " [slow] ")
+    .replace(/\[(EMPHASIS|SMILE)\]/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const preferLite = audition || spokenScript.length <= 220;
+  const candidateModels = preferLite
+    ? ([GEMINI_TTS_MODELS[1], GEMINI_TTS_MODELS[0], GEMINI_TTS_MODELS[2]] as const)
+    : GEMINI_TTS_MODELS;
+
+  const deliveryDirection =
+    speedHint === "slow"
+      ? "Speak slowly and clearly at ~0.8x pace with natural American English sentence stress, thought-group pauses, and smooth linking so an English learner can shadow along:"
+      : "Speak naturally as a fluent, warm American English speaker with crisp rhythm and natural sentence stress:";
+
+  let lastError: any = null;
+  for (const modelCandidate of candidateModels) {
+    const cacheKey = `${modelCandidate}::${geminiVoice}::${speedHint}::${spokenScript}`;
+    const cached = geminiTtsCache.get(cacheKey);
+    if (cached) {
+      geminiTtsCache.delete(cacheKey);
+      geminiTtsCache.set(cacheKey, cached);
+      return { wav: cached.wav, cacheHit: true, modelUsed: cached.modelUsed };
+    }
+
+    try {
+      const response = await gemini.models.generateContent({
+        model: modelCandidate,
+        contents: [
+          {
+            role: "user",
+            parts: [{ text: `${deliveryDirection}\n\n${spokenScript}` }],
+          },
+        ],
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: geminiVoice,
+              },
+            },
+          },
+        },
+      });
+
+      const parts = response.candidates?.[0]?.content?.parts || [];
+      const pcmChunks: Buffer[] = [];
+      let sampleRate = 24000;
+
+      for (const part of parts) {
+        if (part.inlineData?.data) {
+          const rateMatch = String(part.inlineData.mimeType || "").match(/rate=(\d+)/i);
+          if (rateMatch) sampleRate = Number(rateMatch[1]) || 24000;
+          pcmChunks.push(Buffer.from(part.inlineData.data, "base64"));
+        }
+      }
+
+      if (pcmChunks.length === 0) {
+        throw new Error(`Gemini TTS (${modelCandidate}) returned no audio payload.`);
+      }
+
+      const wav = pcmToWavBuffer(Buffer.concat(pcmChunks), sampleRate);
+      geminiTtsCache.set(cacheKey, { wav, modelUsed: modelCandidate });
+      if (geminiTtsCache.size > GEMINI_TTS_CACHE_MAX) {
+        const firstKey = geminiTtsCache.keys().next().value;
+        if (firstKey !== undefined) geminiTtsCache.delete(firstKey);
+      }
+      return { wav, cacheHit: false, modelUsed: modelCandidate };
+    } catch (err: any) {
+      lastError = err;
+      const status = Number(err?.status || 0);
+      const msg = String(err?.message || "");
+      const isRetryable =
+        status === 400 ||
+        status === 404 ||
+        status === 429 ||
+        status === 503 ||
+        /not found|quota|exhausted|unavailable|unsupported/i.test(msg);
+      if (!isRetryable) throw err;
+      console.warn(`Gemini TTS model ${modelCandidate} failed (${status || msg}), trying next fallback...`);
+    }
+  }
+
+  throw lastError || new Error("All Gemini TTS models failed.");
+}
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
-  app.use(express.json());
+  app.use(express.json({ limit: "15mb" }));
 
-  // API routes
-  app.post("/api/suggest", async (req, res) => {
+  // 0. Health & capability catalog
+  app.get("/api/health", (_req, res) => {
+    res.json({
+      ok: true,
+      aiConfigured: isAiConfigured(),
+      geminiTtsConfigured: isGeminiConfigured(),
+      newsConfigured: Boolean(process.env.WORLD_NEWS_API_KEY?.trim()),
+      model: DEFAULT_TEXT_MODEL,
+      models: {
+        text: ALLOWED_TEXT_MODELS,
+        vision: VISION_MODEL,
+        stt: [STT_PRIMARY_MODEL, STT_FALLBACK_MODEL],
+        tts: TTS_MODEL,
+        ttsFallback: GEMINI_TTS_MODELS,
+        voices: ORPHEUS_VOICES,
+        geminiVoices: GEMINI_VOICES,
+      },
+    });
+  });
+
+  // 1. Pragmatic Register Spectrum (3 contrasting native alternatives + prosody + memory prompt)
+  async function handleSuggestSpectrum(req: express.Request, res: express.Response) {
+    const groq = getGroqClient();
+    if (!groq) {
+      return res.status(503).json({
+        error: "GROQ_API_KEY is not configured on the server.",
+      });
+    }
+
     try {
-      const { original, formality, directness, intent } = req.body;
-      if (!original) {
+      const {
+        original,
+        formality = "Professional",
+        directness = "Neutral",
+        intent = "Explain",
+        focusCustom = false,
+        model,
+      } = req.body;
+
+      if (!original || !String(original).trim()) {
         return res.status(400).json({ error: "Missing original phrase" });
       }
 
-      const systemPrompt = "You are an expert AI communication coach specializing in American English fluency, advanced prosody, and workplace pragmatics. Your job is to take a user's rough, basic, or overly blunt phrase and transform it into a highly effective 'Native Alternative' based on specific situational constraints.\n\nOutput ONLY valid JSON. Do not include markdown code block backticks (`json ... `) in your final response—just the raw JSON object.";
-      const text = `ORIGINAL PHRASE: "${original}"
-FORMALITY: ${formality || 'Neutral'}
-DIRECTNESS: ${directness || 'Direct'}
-INTENT: ${intent || 'Collaborating'}
+      const registerInstruction = focusCustom
+        ? `Create 3 distinct native alternatives:
+1. Variant 1 MUST strictly match the user's selected setting: Formality="${formality}", Directness="${directness}", Intent="${intent}". Give it an accurate registerLabel (e.g. "${formality} · ${directness}").
+2. Variant 2 MUST show a contrasting higher-diplomacy or executive register.
+3. Variant 3 MUST show a contrasting warm casual / everyday peer register.`
+        : `Create 3 contrasting social-register native alternatives so the learner can compare how tone changes across relationships:
+1. "Diplomatic / Executive" (Formality: "Formal", Directness: "Diplomatic", Intent: "${intent}")
+2. "Natural Professional" (Formality: "Professional", Directness: "Neutral", Intent: "${intent}")
+3. "Warm Casual" (Formality: "Casual", Directness: "Direct", Intent: "${intent}")`;
 
-CRITICAL INSTRUCTION: Ensure the phrasing distinctly and heavily reflects the specific combination of Formality, Directness, and Intent. Tailor the vocabulary, sentence structure, and tone explicitly to these settings so that changing the settings produces a noticeably different sentence.
+      const prompt = `You are an elite American English pragmatics, prosody, and C1/C2 fluency coach.
+A learner wants to express this rough or basic thought more naturally:
+ORIGINAL PHRASE: "${String(original).trim()}"
 
-Your task is to output a clean JSON object with the following fields:
-- native_alternative: A highly natural, grammatically flawless phrase that matches the selected Formality, Directness, and Intent perfectly.
-- prosody_map: The native phrase rewritten with markdown formatting to guide pronunciation. Bold the words that receive primary sentence stress, and use forward slashes ( / ) to indicate natural pause boundaries (thought groups).
-- linguistic_notes: A brief, plain-English explanation (max 2 sentences) pointing out any phrasal verbs, connected speech links, or cultural nuances used in the phrase.
-- youtube_search_query: A precise search query (e.g., specific keywords or exact phrase in quotes) that will help the user find examples of real people saying this phrase or type of phrase on YouTube.
-- youglish_query: The exact word or short phrase string to drop directly into YouGlish for pronunciation practice.`;
+${registerInstruction}
 
-      const response = await groq.chat.completions.create({
-        model: "openai/gpt-oss-120b",
+Return ONLY a raw JSON object (no markdown fences) with:
+- "originalDiagnosis": 1 concise plain-English sentence explaining why the original phrase sounds overly blunt, textbook, or non-native.
+- "memoryPrompt": 1 warm, specific question asking the learner to connect this phrase to a real moment in their life (e.g., "Think of a recent meeting where someone pushed an unrealistic deadline—who were you talking to?").
+- "coreChunk": the central 2-5 word idiomatic chunk or collocation shared or anchored here (e.g., "get on the same page" or "revisit the timeline") suitable for dictionary/video lookup.
+- "variants": an array of exactly 3 objects, each with:
+  - "id": short slug ("v1", "v2", "v3")
+  - "registerLabel": concise 2-3 word label
+  - "formality": "Formal" | "Professional" | "Casual"
+  - "directness": "Direct" | "Neutral" | "Diplomatic"
+  - "intent": "Explain" | "Persuade" | "Push Back" | "Soften"
+  - "nativeAlternative": natural, spoken C1/C2 American English phrasing
+  - "socialSubtext": 1 short sentence describing how a native listener emotionally perceives this phrasing
+  - "prosodyMap": the exact nativeAlternative marked up for rhythm: **BOLD** the primary stressed words, use " / " between natural thought-group pauses, and use "‿" between connected-speech links (e.g., "kind‿of").
+  - "linguisticNotes": 1-2 crisp sentences explaining the idiom, softener, phrasal verb, or connected speech feature.
+  - "contextExamples": array of 2 objects { "setting": string, "line": string } showing how this expression works in 2 different everyday or workplace contexts.`;
+
+      const { content, modelUsed } = await runChatCompletion({
+        groq,
+        model,
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are an expert American English pragmatics and prosody coach. Output ONLY valid raw JSON.",
+          },
+          { role: "user", content: prompt },
+        ],
         temperature: 0.7,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: text }
-        ],
-        response_format: { type: "json_object" },
       });
 
-      const responseText = response.choices[0]?.message?.content || "{}";
-      let suggestion = {};
-      try {
-        suggestion = JSON.parse(responseText);
-      } catch (e) {
-        console.error("JSON parse error from Groq:", responseText);
-        return res.status(500).json({ error: "Failed to parse suggestion from AI" });
-      }
-      
-      res.json(suggestion);
-    } catch (error: any) {
-      console.error("Error generating suggestions:", error);
-      const isRateLimit = error?.status === 429 || error?.message?.includes("quota") || error?.status === 503;
-      res.status(isRateLimit ? 429 : 500).json({ error: isRateLimit ? "Rate limit exceeded. Please try again later." : "Internal server error" });
-    }
-  });
+      const parsed = extractJson<any>(content);
+      const rawVariants = Array.isArray(parsed?.variants) ? parsed.variants : [];
+      const globalChunk = String(parsed?.coreChunk || "").trim();
 
-  app.post("/api/media", async (req, res) => {
+      const variants = rawVariants.slice(0, 3).map((v: any, idx: number) => {
+        const nativeAlt = String(v?.nativeAlternative || "").trim();
+        const media = buildMediaUrls(globalChunk || nativeAlt, nativeAlt);
+        return {
+          id: String(v?.id || `v${idx + 1}`),
+          registerLabel: String(v?.registerLabel || `Option ${idx + 1}`),
+          formality: String(v?.formality || formality),
+          directness: String(v?.directness || directness),
+          intent: String(v?.intent || intent),
+          nativeAlternative: nativeAlt,
+          socialSubtext: String(v?.socialSubtext || ""),
+          prosodyMap: String(v?.prosodyMap || nativeAlt),
+          linguisticNotes: String(v?.linguisticNotes || ""),
+          contextExamples: Array.isArray(v?.contextExamples)
+            ? v.contextExamples.slice(0, 2).map((c: any) => ({
+                setting: String(c?.setting || "Real-world context"),
+                line: String(c?.line || ""),
+              }))
+            : [],
+          coreChunk: media.coreChunk,
+          youtubeUrl: media.youtubeUrl,
+          youglishUrl: media.youglishUrl,
+        };
+      });
+
+      res.json({
+        originalDiagnosis: String(parsed?.originalDiagnosis || ""),
+        memoryPrompt: String(
+          parsed?.memoryPrompt || "When was a real moment you wished you had said this?"
+        ),
+        coreChunk: globalChunk || variants[0]?.coreChunk || "",
+        variants,
+        modelUsed,
+      });
+    } catch (error: any) {
+      handleAiError(res, error, "Error generating pragmatic spectrum:");
+    }
+  }
+
+  app.post("/api/suggest-spectrum", handleSuggestSpectrum);
+
+  // Backwards-compatible single-phrase /api/suggest wrapper
+  app.post("/api/suggest", async (req, res) => {
+    const groq = getGroqClient();
+    if (!groq) {
+      return res.status(503).json({ error: "GROQ_API_KEY is not configured on the server." });
+    }
     try {
-      const { target } = req.body;
-      if (!target) {
-        return res.status(400).json({ error: "Missing target phrase" });
-      }
+      const { original, formality, directness, intent, model } = req.body;
+      if (!original) return res.status(400).json({ error: "Missing original phrase" });
 
-      const systemPrompt = "You are a helpful assistant. Output JSON only.";
-      const text = `Analyze the target phrase: "${target}".
-1. Provide a short, hypothetical or common real-world context where someone might use this phrase. Keep it to 1-2 sentences.
-2. Extract ONLY the core idiom or main part of the phrase, removing any surrounding contextual words, pronouns, or filler words that would produce false results in a search engine. (For example, for "I think we managed to reach a consensus", the core phrase is "reach a consensus").
+      const prompt = `Transform "${original}" into a natural American English native alternative matching Formality="${formality || "Professional"}", Directness="${directness || "Neutral"}", Intent="${intent || "Explain"}".
+Return ONLY raw JSON with keys: "native_alternative", "prosody_map", "linguistic_notes", "youtube_search_query", "youglish_query".`;
 
-Return a JSON object with two keys: "context" (string) and "corePhrase" (string).`;
-
-      const response = await groq.chat.completions.create({
-        model: "openai/gpt-oss-120b",
+      const { content } = await runChatCompletion({
+        groq,
+        model,
         messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: text }
+          { role: "system", content: "You are an American English fluency coach. Output raw JSON only." },
+          { role: "user", content: prompt },
         ],
-        response_format: { type: "json_object" },
+        temperature: 0.7,
       });
 
-      const responseText = response.choices[0]?.message?.content || "{}";
-      
-      let mediaData: any = {};
-      try {
-        mediaData = JSON.parse(responseText);
-      } catch (e) {
-        console.error("JSON parse error from Groq:", responseText);
-        return res.status(500).json({ error: "Failed to parse media search from AI" });
-      }
-      
-      const searchPhrase = mediaData.corePhrase || target;
-
-      // Construct reliable search URLs instead of hallucinated direct video links
-      mediaData.youtubeUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(searchPhrase)}`;
-      // Clean punctuation for YouGlish
-      const cleanTarget = searchPhrase.replace(/[.,?!]/g, '').trim();
-      mediaData.youglishUrl = `https://youglish.com/pronounce/${encodeURIComponent(cleanTarget)}/english`;
-
-      res.json(mediaData);
+      res.json(extractJson(content));
     } catch (error: any) {
-      console.error("Error finding media example:", error);
-      const isRateLimit = error?.status === 429 || error?.message?.includes("quota") || error?.status === 503;
-      res.status(isRateLimit ? 429 : 500).json({ error: isRateLimit ? "Rate limit exceeded. Please try again later." : "Internal server error" });
+      handleAiError(res, error, "Error generating suggestion:");
     }
   });
 
+  // 2. Catch in the Wild: Vision (Qwen 3.8 27B) or Raw Text phrase extraction
+  app.post("/api/extract-wild-phrases", async (req, res) => {
+    const groq = getGroqClient();
+    if (!groq) {
+      return res.status(503).json({ error: "GROQ_API_KEY is not configured on the server." });
+    }
+
+    try {
+      const { imageDataUrl, rawText, model } = req.body;
+      if (!imageDataUrl && (!rawText || !String(rawText).trim())) {
+        return res.status(400).json({ error: "Provide an image or pasted text to extract phrases from." });
+      }
+
+      const instruction = `You are a C1/C2 American English fluency coach helping a learner notice high-value natural idioms, collocations, and pragmatic expressions from real-world media (emails, articles, Slack messages, subtitles, or notes).
+
+Extract 3 to 5 of the most useful reusable C1/C2 phrases/chunks from the content.
+Return ONLY a raw JSON object (no markdown fences) with:
+- "sourceSummary": 1 short sentence describing what the snippet is about.
+- "phrases": array of 3-5 objects, each with:
+  - "originalBasic": how a B1/B2 learner would say the same idea plainly
+  - "nativeAlternative": the natural C1/C2 phrase (extracted or cleanly adapted into a complete reusable spoken sentence)
+  - "coreChunk": the 2-5 word core expression
+  - "registerLabel": short label (e.g. "Executive Diplomatic", "Idiomatic Peer", "Warm Casual")
+  - "formality": "Formal" | "Professional" | "Casual"
+  - "directness": "Direct" | "Neutral" | "Diplomatic"
+  - "intent": "Explain" | "Persuade" | "Push Back" | "Soften"
+  - "socialSubtext": 1 short sentence on when & why native speakers reach for this phrase
+  - "prosodyMap": nativeAlternative marked with **STRESS**, " / " pause breaks, and "‿" connected links
+  - "linguisticNotes": 1-2 crisp sentences on nuance or usage
+  - "memoryPrompt": 1 short personal reflection question so the learner connects it to their own life
+  - "contextExamples": array of 2 objects { "setting": string, "line": string }`;
+
+      let rawContent = "";
+      let modelUsed = VISION_MODEL;
+
+      if (imageDataUrl) {
+        const response = await groq.chat.completions.create({
+          model: VISION_MODEL,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "image_url", image_url: { url: imageDataUrl } },
+                { type: "text", text: instruction },
+              ],
+            },
+          ],
+          temperature: 0.45,
+          max_tokens: 2400,
+        });
+        rawContent = response.choices[0]?.message?.content || "";
+      } else {
+        const resChat = await runChatCompletion({
+          groq,
+          model,
+          messages: [
+            { role: "system", content: "You are a C1/C2 English fluency coach. Output raw JSON only." },
+            { role: "user", content: `${instruction}\n\nSOURCE TEXT:\n"""\n${String(rawText).slice(0, 4000)}\n"""` },
+          ],
+          temperature: 0.5,
+        });
+        rawContent = resChat.content;
+        modelUsed = resChat.modelUsed;
+      }
+
+      const parsed = extractJson<any>(rawContent);
+      const rawPhrases = Array.isArray(parsed?.phrases) ? parsed.phrases : [];
+      const phrases = rawPhrases.map((p: any) => {
+        const nativeAlt = String(p?.nativeAlternative || "").trim();
+        const media = buildMediaUrls(String(p?.coreChunk || nativeAlt), nativeAlt);
+        return {
+          originalBasic: String(p?.originalBasic || ""),
+          nativeAlternative: nativeAlt,
+          coreChunk: media.coreChunk,
+          registerLabel: String(p?.registerLabel || "Natural C1/C2"),
+          formality: String(p?.formality || "Professional"),
+          directness: String(p?.directness || "Neutral"),
+          intent: String(p?.intent || "Explain"),
+          socialSubtext: String(p?.socialSubtext || ""),
+          prosodyMap: String(p?.prosodyMap || nativeAlt),
+          linguisticNotes: String(p?.linguisticNotes || ""),
+          memoryPrompt: String(p?.memoryPrompt || "Where could you use this phrase this week?"),
+          contextExamples: Array.isArray(p?.contextExamples)
+            ? p.contextExamples.slice(0, 2).map((c: any) => ({
+                setting: String(c?.setting || "Real-world context"),
+                line: String(c?.line || ""),
+              }))
+            : [],
+          youtubeUrl: media.youtubeUrl,
+          youglishUrl: media.youglishUrl,
+        };
+      });
+
+      res.json({
+        sourceSummary: String(parsed?.sourceSummary || "Extracted native expressions"),
+        phrases,
+        modelUsed,
+      });
+    } catch (error: any) {
+      handleAiError(res, error, "Error extracting wild phrases:");
+    }
+  });
+
+  // 3. Whisper Large v3 Turbo Speech-to-Text
+  app.post("/api/transcribe", async (req, res) => {
+    const groq = getGroqClient();
+    if (!groq) {
+      return res.status(503).json({ error: "GROQ_API_KEY is not configured on the server." });
+    }
+
+    try {
+      const { audioBase64, mimeType = "audio/webm" } = req.body;
+      if (!audioBase64 || typeof audioBase64 !== "string") {
+        return res.status(400).json({ error: "Missing audio payload" });
+      }
+
+      const cleanedBase64 = audioBase64.includes(",") ? audioBase64.split(",")[1] : audioBase64;
+      const buffer = Buffer.from(cleanedBase64, "base64");
+      if (buffer.length < 100) {
+        return res.status(400).json({ error: "Recording too short. Speak for at least 1–2 seconds." });
+      }
+
+      const ext = mimeType.includes("mp4")
+        ? "m4a"
+        : mimeType.includes("ogg")
+          ? "ogg"
+          : mimeType.includes("wav")
+            ? "wav"
+            : "webm";
+
+      const file = await toFile(buffer, `fluency-recording.${ext}`, { type: mimeType });
+
+      let result: any;
+      let modelUsed = STT_PRIMARY_MODEL;
+      try {
+        result = await groq.audio.transcriptions.create({
+          file,
+          model: STT_PRIMARY_MODEL,
+          language: "en",
+          prompt: "Include natural spoken words and hesitations like um, uh, like, you know.",
+        });
+      } catch (err: any) {
+        console.warn("Primary Whisper failed, falling back to whisper-large-v3:", err?.message);
+        modelUsed = STT_FALLBACK_MODEL;
+        const retryFile = await toFile(buffer, `fluency-recording.${ext}`, { type: mimeType });
+        result = await groq.audio.transcriptions.create({
+          file: retryFile,
+          model: STT_FALLBACK_MODEL,
+          language: "en",
+          prompt: "Include natural spoken words and hesitations like um, uh, like, you know.",
+        });
+      }
+
+      res.json({ text: (result?.text || "").trim(), modelUsed });
+    } catch (error: any) {
+      handleAiError(res, error, "Error transcribing audio:");
+    }
+  });
+
+  // 4. Hybrid Neural TTS (Single Voice)
+  app.post("/api/tts", async (req, res) => {
+    try {
+      const {
+        text,
+        voice = "troy",
+        provider = "auto",
+        audition = false,
+        speedHint = "normal",
+      } = req.body;
+      if (!text || typeof text !== "string" || !text.trim()) {
+        return res.status(400).json({ error: "Missing text to speak" });
+      }
+
+      const safeOrpheusVoice = resolveOrpheusVoice(voice);
+      const safeGeminiVoice = resolveGeminiVoice(voice);
+      const safeProvider: "auto" | "groq" | "gemini" =
+        provider === "groq" || provider === "gemini" ? provider : "auto";
+      const safeSpeed: "normal" | "slow" = speedHint === "slow" ? "slow" : "normal";
+      const isAudition = Boolean(audition);
+
+      const sendGeminiAudio = async () => {
+        const { wav, cacheHit, modelUsed } = await synthesizeWithGeminiTts(
+          text,
+          safeGeminiVoice,
+          isAudition,
+          safeSpeed
+        );
+        res.setHeader("Access-Control-Expose-Headers", "X-TTS-Provider, X-TTS-Voice, X-TTS-Chunks, X-TTS-Cache-Hits");
+        res.setHeader("Content-Type", "audio/wav");
+        res.setHeader("Content-Length", String(wav.length));
+        res.setHeader("X-TTS-Provider", modelUsed);
+        res.setHeader("X-TTS-Voice", safeGeminiVoice);
+        res.setHeader("X-TTS-Chunks", "1");
+        res.setHeader("X-TTS-Cache-Hits", cacheHit ? "1" : "0");
+        return res.send(wav);
+      };
+
+      if (safeProvider === "gemini") {
+        return await sendGeminiAudio();
+      }
+
+      // Day-1 improvement: route long text (> 1000 chars) or slow-shadowing requests straight to Gemini when configured
+      if (safeProvider === "auto" && isGeminiConfigured() && (text.length > 1000 || safeSpeed === "slow")) {
+        return await sendGeminiAudio();
+      }
+
+      const groqCoolingDown =
+        liveResetAtMs > Date.now() &&
+        ((liveRemainingTokens !== null && liveRemainingTokens <= 0) ||
+          (liveRemainingRequests !== null && liveRemainingRequests <= 0));
+
+      if (safeProvider === "auto" && groqCoolingDown && isGeminiConfigured()) {
+        console.warn("Groq Orpheus cooling down; routing straight to Gemini 3.8 TTS.");
+        return await sendGeminiAudio();
+      }
+
+      const groq = getGroqClient();
+      if (groq) {
+        try {
+          const segments = splitTextForOrpheus(text, 195, 70).slice(0, 28);
+          if (segments.length === 0) {
+            return res.status(400).json({ error: "No speakable text provided" });
+          }
+
+          const wavParts: Array<{ buf: Buffer; pauseAfterMs: number }> = [];
+          let cacheHits = 0;
+
+          for (const seg of segments) {
+            const { buf, cacheHit } = await synthesizeOrpheusChunkWithRetry(groq, safeOrpheusVoice, seg.text);
+            if (cacheHit) cacheHits++;
+            wavParts.push({ buf, pauseAfterMs: seg.pauseAfterMs });
+          }
+
+          const merged = buildMergedWav(wavParts);
+          res.setHeader("Access-Control-Expose-Headers", "X-TTS-Provider, X-TTS-Voice, X-TTS-Chunks, X-TTS-Cache-Hits");
+          res.setHeader("Content-Type", "audio/wav");
+          res.setHeader("Content-Length", String(merged.length));
+          res.setHeader("X-TTS-Provider", "groq-orpheus");
+          res.setHeader("X-TTS-Voice", safeOrpheusVoice);
+          res.setHeader("X-TTS-Chunks", String(segments.length));
+          res.setHeader("X-TTS-Cache-Hits", String(cacheHits));
+          return res.send(merged);
+        } catch (groqErr: any) {
+          if (safeProvider === "auto" && isGeminiConfigured()) {
+            console.warn("Groq Orpheus unavailable; falling back to Gemini TTS:", groqErr?.message);
+            return await sendGeminiAudio();
+          }
+          throw groqErr;
+        }
+      } else if (safeProvider === "auto" && isGeminiConfigured()) {
+        return await sendGeminiAudio();
+      }
+
+      return res.status(503).json({
+        error: "Neither GROQ_API_KEY nor GEMINI_API_KEY is configured for TTS.",
+        fallbackToBrowser: true,
+      });
+    } catch (error: any) {
+      console.error("Hybrid TTS error:", error);
+      const status = Number(error?.status || 500);
+      const message = error?.error?.message || error?.message || "Neural TTS unavailable";
+      return res.status(status >= 400 && status < 600 ? status : 500).json({
+        error: message,
+        retryAfterSec: typeof error?.retryAfterSec === "number" ? error.retryAfterSec : undefined,
+        fallbackToBrowser: true,
+      });
+    }
+  });
+
+  // 5. Two-Voice Dialogue Synthesis (Consistent single provider across all turns so WAV formats match)
+  app.post("/api/tts-dialogue", async (req, res) => {
+    try {
+      const { turns, voiceA = "Charon", voiceB = "Aoede", provider = "auto" } = req.body;
+      if (!Array.isArray(turns) || turns.length === 0) {
+        return res.status(400).json({ error: "Missing dialogue turns" });
+      }
+
+      const cappedTurns = turns
+        .slice(0, 16)
+        .map((t: any) => ({
+          speaker: t?.speaker === "B" ? ("B" as const) : ("A" as const),
+          text: String(t?.text || "").trim(),
+        }))
+        .filter((t) => t.text.length > 0);
+
+      if (cappedTurns.length === 0) {
+        return res.status(400).json({ error: "No speakable dialogue turns provided" });
+      }
+
+      const safeProvider: "auto" | "groq" | "gemini" =
+        provider === "groq" || provider === "gemini" ? provider : "auto";
+
+      // Choose ONE consistent engine for the entire dialogue so sampleRate/channels match cleanly
+      const useGemini =
+        safeProvider === "gemini" || (safeProvider === "auto" && isGeminiConfigured());
+
+      if (useGemini) {
+        if (!isGeminiConfigured()) {
+          return res.status(503).json({
+            error: "GEMINI_API_KEY is not configured for Gemini Dialogue TTS.",
+            fallbackToBrowser: true,
+          });
+        }
+        const gVoiceA = resolveGeminiVoice(voiceA);
+        const gVoiceB = resolveGeminiVoice(voiceB);
+
+        const wavParts: Array<{ buf: Buffer; pauseAfterMs: number }> = [];
+        let cacheHits = 0;
+        let modelUsed = GEMINI_TTS_MODELS[0] as string;
+
+        for (const turn of cappedTurns) {
+          const speakerVoice = turn.speaker === "A" ? gVoiceA : gVoiceB;
+          const result = await synthesizeWithGeminiTts(turn.text, speakerVoice, false, "normal");
+          if (result.cacheHit) cacheHits++;
+          modelUsed = result.modelUsed;
+          wavParts.push({ buf: result.wav, pauseAfterMs: 260 });
+        }
+
+        const merged = buildMergedWav(wavParts);
+        res.setHeader(
+          "Access-Control-Expose-Headers",
+          "X-TTS-Provider, X-TTS-Voice, X-TTS-Chunks, X-TTS-Cache-Hits, X-TTS-Turns"
+        );
+        res.setHeader("Content-Type", "audio/wav");
+        res.setHeader("Content-Length", String(merged.length));
+        res.setHeader("X-TTS-Provider", modelUsed);
+        res.setHeader("X-TTS-Voice", `${gVoiceA} + ${gVoiceB}`);
+        res.setHeader("X-TTS-Chunks", String(cappedTurns.length));
+        res.setHeader("X-TTS-Cache-Hits", String(cacheHits));
+        res.setHeader("X-TTS-Turns", String(cappedTurns.length));
+        return res.send(merged);
+      }
+
+      // Groq Orpheus path
+      const groq = getGroqClient();
+      if (!groq) {
+        return res.status(503).json({
+          error: "Neither GEMINI_API_KEY nor GROQ_API_KEY is configured for dialogue TTS.",
+          fallbackToBrowser: true,
+        });
+      }
+
+      const oVoiceA = resolveOrpheusVoice(voiceA);
+      const oVoiceB = resolveOrpheusVoice(voiceB);
+      const wavParts: Array<{ buf: Buffer; pauseAfterMs: number }> = [];
+      let cacheHits = 0;
+      let totalChunks = 0;
+
+      for (const turn of cappedTurns) {
+        const speakerVoice = turn.speaker === "A" ? oVoiceA : oVoiceB;
+        const segs = splitTextForOrpheus(turn.text, 195, 70);
+        for (let idx = 0; idx < segs.length; idx++) {
+          const seg = segs[idx];
+          const { buf, cacheHit } = await synthesizeOrpheusChunkWithRetry(groq, speakerVoice, seg.text);
+          if (cacheHit) cacheHits++;
+          totalChunks++;
+          const isLastSegOfTurn = idx === segs.length - 1;
+          wavParts.push({ buf, pauseAfterMs: isLastSegOfTurn ? 260 : seg.pauseAfterMs });
+        }
+      }
+
+      const merged = buildMergedWav(wavParts);
+      res.setHeader(
+        "Access-Control-Expose-Headers",
+        "X-TTS-Provider, X-TTS-Voice, X-TTS-Chunks, X-TTS-Cache-Hits, X-TTS-Turns"
+      );
+      res.setHeader("Content-Type", "audio/wav");
+      res.setHeader("Content-Length", String(merged.length));
+      res.setHeader("X-TTS-Provider", "groq-orpheus");
+      res.setHeader("X-TTS-Voice", `${oVoiceA} + ${oVoiceB}`);
+      res.setHeader("X-TTS-Chunks", String(totalChunks));
+      res.setHeader("X-TTS-Cache-Hits", String(cacheHits));
+      res.setHeader("X-TTS-Turns", String(cappedTurns.length));
+      return res.send(merged);
+    } catch (error: any) {
+      console.error("Dialogue TTS error:", error);
+      const status = Number(error?.status || 500);
+      return res.status(status >= 400 && status < 600 ? status : 500).json({
+        error: error?.message || "Dialogue audio synthesis failed",
+        fallbackToBrowser: true,
+      });
+    }
+  });
+
+  // 6. Active Gym Challenge Generator (Pragmatic Fit OR Context Transfer Cloze)
+  app.post("/api/gym-challenge", async (req, res) => {
+    const groq = getGroqClient();
+    if (!groq) {
+      return res.status(503).json({ error: "GROQ_API_KEY is not configured on the server." });
+    }
+
+    try {
+      const { mode = "pragmatic-fit", phrase, model } = req.body;
+      if (!phrase || !phrase.target) {
+        return res.status(400).json({ error: "Missing phrase data for drill" });
+      }
+
+      if (mode === "context-cloze") {
+        const coreHint = phrase.coreChunk || phrase.target;
+        const prompt = `Create a fresh, realistic workplace or everyday sentence (DIFFERENT from the learner's original wording) that naturally uses the core expression from:
+Target Phrase: "${phrase.target}"
+Core Chunk: "${coreHint}"
+Register: ${phrase.formality || "Professional"}, ${phrase.directness || "Neutral"}
+
+Replace ONLY the core idiom/expression in that new sentence with "_____" so the learner must recall the pattern in a new context.
+Return ONLY raw JSON:
+- "setting": 2-4 word context label (e.g. "Budget Review Call")
+- "sentenceWithBlank": the fresh sentence containing "_____"
+- "answerChunk": the exact words that fill the blank (concise 2-6 word chunk)
+- "hint": a short 3-6 word semantic hint (NOT giving away the answer words)
+- "fullSentence": the complete sentence with the blank filled in`;
+
+        const { content } = await runChatCompletion({
+          groq,
+          model,
+          messages: [
+            { role: "system", content: "You design C1/C2 pattern-transfer cloze drills. Output raw JSON only." },
+            { role: "user", content: prompt },
+          ],
+          temperature: 0.7,
+        });
+
+        const parsed = extractJson<any>(content);
+        return res.json({
+          mode: "context-cloze",
+          setting: String(parsed?.setting || "Real-World Transfer"),
+          sentenceWithBlank: String(parsed?.sentenceWithBlank || ""),
+          answerChunk: String(parsed?.answerChunk || coreHint),
+          hint: String(parsed?.hint || "Think of the idiomatic chunk"),
+          fullSentence: String(parsed?.fullSentence || phrase.target),
+        });
+      }
+
+      // Default: pragmatic-fit
+      const prompt = `Create a realistic 2-sentence social or workplace mini-scenario where the best response uses the target C1/C2 phrase (or its core register & expression):
+Original blunt thought: "${phrase.original || ""}"
+Target Native Phrase: "${phrase.target}"
+Register: ${phrase.formality || "Professional"} · ${phrase.directness || "Neutral"}
+
+Create 3 candidate responses for the learner to choose between:
+1. BEST CHOICE: Natural, emotionally intelligent C1/C2 response matching the Target Native Phrase's register.
+2. DISTRACTOR A (Too Blunt / Literal): Sounds awkward, defensive, or non-native.
+3. DISTRACTOR B (Overly Stiff / Clumsy): Sounds robotic, pompous, or wrong for the social context.
+
+Return ONLY raw JSON:
+- "scenario": 2-sentence realistic situation description
+- "promptQuestion": e.g. "Which response lands best here?"
+- "bestOption": { "text": string, "toneTag": string, "feedback": string }
+- "bluntOption": { "text": string, "toneTag": string, "feedback": string }
+- "stiffOption": { "text": string, "toneTag": string, "feedback": string }`;
+
+      const { content } = await runChatCompletion({
+        groq,
+        model,
+        messages: [
+          { role: "system", content: "You design C1/C2 pragmatic judgment drills. Output raw JSON only." },
+          { role: "user", content: prompt },
+        ],
+        temperature: 0.7,
+      });
+
+      const parsed = extractJson<any>(content);
+      const rawOptions = [
+        {
+          id: "best",
+          text: String(parsed?.bestOption?.text || phrase.target),
+          isBest: true,
+          toneTag: String(parsed?.bestOption?.toneTag || "Natural C1/C2 Fit"),
+          feedback: String(parsed?.bestOption?.feedback || "Spot-on social register and natural rhythm."),
+        },
+        {
+          id: "blunt",
+          text: String(parsed?.bluntOption?.text || phrase.original || "I disagree with this."),
+          isBest: false,
+          toneTag: String(parsed?.bluntOption?.toneTag || "Too Blunt / Direct"),
+          feedback: String(parsed?.bluntOption?.feedback || "Technically clear, but risks sounding abrupt or defensive."),
+        },
+        {
+          id: "stiff",
+          text: String(parsed?.stiffOption?.text || "I hereby submit my formal disagreement regarding this matter."),
+          isBest: false,
+          toneTag: String(parsed?.stiffOption?.toneTag || "Overly Stiff"),
+          feedback: String(parsed?.stiffOption?.feedback || "Feels textbook or robotic for a live conversation."),
+        },
+      ];
+
+      // Shuffle deterministically-randomly server side
+      for (let i = rawOptions.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [rawOptions[i], rawOptions[j]] = [rawOptions[j], rawOptions[i]];
+      }
+
+      return res.json({
+        mode: "pragmatic-fit",
+        scenario: String(parsed?.scenario || "A colleague proposes a plan you know has a major flaw."),
+        promptQuestion: String(parsed?.promptQuestion || "Which response fits best?"),
+        options: rawOptions,
+      });
+    } catch (error: any) {
+      handleAiError(res, error, "Error generating gym challenge:");
+    }
+  });
+
+  // 7. Active Recall Evaluator (Spoken or Typed production)
+  app.post("/api/evaluate-recall", async (req, res) => {
+    const groq = getGroqClient();
+    if (!groq) {
+      return res.status(503).json({ error: "GROQ_API_KEY is not configured on the server." });
+    }
+
+    try {
+      const {
+        targetPhrase,
+        originalPhrase,
+        coreChunk,
+        formality,
+        directness,
+        learnerResponse,
+        scenario,
+        model,
+      } = req.body;
+
+      if (!targetPhrase || !learnerResponse) {
+        return res.status(400).json({ error: "Missing target phrase or learner response" });
+      }
+
+      const prompt = `Evaluate a learner's active recall attempt in an American English C1/C2 fluency drill.
+Be encouraging and fair: accept natural paraphrases or small variations if they nail the meaning, idiomatic chunk, and social register—do NOT require robotic word-for-word perfection.
+
+Original thought: "${originalPhrase || ""}"
+Target expression: "${targetPhrase}"
+Core chunk: "${coreChunk || ""}"
+Target register: ${formality || "Professional"}, ${directness || "Neutral"}
+${scenario ? `Prompt context: "${scenario}"` : ""}
+Learner's response: "${learnerResponse}"
+
+Return ONLY raw JSON:
+- "score": integer 1-5 (5=nailed naturally, 4=very good/minor variation, 3=understandable but missed chunk or register, 2=awkward/partial, 1=off target)
+- "verdict": "nailed" | "close" | "retry"
+- "naturalnessNote": 1-2 encouraging, specific sentences evaluating their phrasing
+- "pragmaticFitNote": 1 sentence on how well their tone matched ${formality || "the"} / ${directness || "target"} register
+- "upgradedEcho": the cleanest natural spoken version for them to echo aloud
+- "suggestedRating": "again" | "hard" | "good" | "easy"`;
+
+      const { content } = await runChatCompletion({
+        groq,
+        model,
+        messages: [
+          { role: "system", content: "You are a supportive American English fluency coach. Output raw JSON only." },
+          { role: "user", content: prompt },
+        ],
+        temperature: 0.4,
+      });
+
+      const parsed = extractJson<any>(content);
+      const score = Math.max(1, Math.min(5, Math.round(Number(parsed?.score) || 3)));
+      const verdict =
+        parsed?.verdict === "nailed" || parsed?.verdict === "close" || parsed?.verdict === "retry"
+          ? parsed.verdict
+          : score >= 4
+            ? "nailed"
+            : score === 3
+              ? "close"
+              : "retry";
+      const suggestedRating =
+        parsed?.suggestedRating === "again" ||
+        parsed?.suggestedRating === "hard" ||
+        parsed?.suggestedRating === "good" ||
+        parsed?.suggestedRating === "easy"
+          ? parsed.suggestedRating
+          : score >= 5
+            ? "easy"
+            : score >= 4
+              ? "good"
+              : score === 3
+                ? "hard"
+                : "again";
+
+      res.json({
+        score,
+        verdict,
+        naturalnessNote: String(parsed?.naturalnessNote || ""),
+        pragmaticFitNote: String(parsed?.pragmaticFitNote || ""),
+        upgradedEcho: String(parsed?.upgradedEcho || targetPhrase),
+        suggestedRating,
+      });
+    } catch (error: any) {
+      handleAiError(res, error, "Error evaluating recall:");
+    }
+  });
+
+  // 8. Mission-Driven Speech Lab Analyzer
   app.post("/api/analyze-speech", async (req, res) => {
+    const groq = getGroqClient();
+    if (!groq) {
+      return res.status(503).json({ error: "GROQ_API_KEY is not configured on the server." });
+    }
+
     try {
-      const { transcript, style } = req.body;
-      if (!transcript) {
+      const { transcript, style = "Business Casual", topic, targetPhrases = [], model } = req.body;
+      if (!transcript || !String(transcript).trim()) {
         return res.status(400).json({ error: "Missing transcript" });
       }
 
-      const targetStyle = style || "Casual";
-      const systemPrompt = "You are an expert English teacher. Output JSON only.";
-      const text = `Analyze the following transcript from an English learner. Identify up to 5 non-native, passive, or slightly unnatural phrases they used that could be upgraded to advanced vocabulary suitable for a ${targetStyle} context.
-Transcript: "${transcript}"
+      const targetsText =
+        Array.isArray(targetPhrases) && targetPhrases.length > 0
+          ? targetPhrases
+              .map(
+                (t: any) =>
+                  `- id="${t.id}" | target="${t.target}" | coreChunk="${t.coreChunk || ""}"`
+              )
+              .join("\n")
+          : "None assigned";
 
-Return a JSON object with an "analysis" key containing an array of objects. Each object must have: "original" (string), "upgraded" (string), "explanation" (string).`;
+      const prompt = `You are an elite C1/C2 American English speaking coach analyzing a learner's spontaneous speech transcript.
+Target Speaking Style: ${style}
+${topic ? `Prompt Topic: "${topic}"` : ""}
 
-      const response = await groq.chat.completions.create({
-        model: "openai/gpt-oss-120b",
+Assigned Mission Target Phrases (check if the learner naturally used any of these or clear inflections/paraphrases of their coreChunk):
+${targetsText}
+
+Learner Transcript:
+"""
+${String(transcript).trim()}
+"""
+
+Return ONLY a raw JSON object (no markdown fences):
+- "cefrEstimate": string like "B2" | "B2+" | "C1" | "C1+" | "C2"
+- "scores": { "lexicalRange": integer 1-10, "pragmaticTone": integer 1-10, "naturalFlow": integer 1-10 }
+- "toneSummary": 2 concise sentences on how the speaker comes across socially and what would unlock the next fluency tier.
+- "deployedTargetIds": array of string IDs from the Assigned Mission Target Phrases that the learner successfully deployed naturally (empty array [] if none).
+- "deploymentNote": 1 short sentence acknowledging deployed targets or giving a quick tip on how one could have fit naturally.
+- "crutchWords": array of up to 4 overused basic/filler habits detected in the transcript (e.g. "very", "good", "thing", "I think maybe"), each { "word": string, "count": number, "alternatives": string[] (2-3 crisp C1/C2 alternatives) }.
+- "upgrades": array of up to 5 specific phrases from the transcript that could be elevated to natural C1/C2 phrasing for a ${style} setting, each with:
+  - "original": exact quote from transcript
+  - "upgraded": natural C1/C2 phrasing
+  - "explanation": 1-2 sentence explanation
+  - "prosodyMap": upgraded marked with **STRESS**, " / " pauses, and "‿" links
+  - "formality": "Formal" | "Professional" | "Casual"
+  - "directness": "Direct" | "Neutral" | "Diplomatic"
+  - "coreChunk": 2-5 word core expression for lookup`;
+
+      const { content, modelUsed } = await runChatCompletion({
+        groq,
+        model,
         messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: text }
+          { role: "system", content: "You are an expert C1/C2 English speaking coach. Output raw JSON only." },
+          { role: "user", content: prompt },
         ],
-        response_format: { type: "json_object" },
+        temperature: 0.55,
       });
 
-      const responseText = response.choices[0]?.message?.content || "{}";
-      let analysis = [];
-      try {
-        const parsed = JSON.parse(responseText);
-        analysis = parsed.analysis || [];
-      } catch (e) {
-        console.error("JSON parse error from Groq:", responseText);
-        return res.status(500).json({ error: "Failed to parse analysis from AI" });
-      }
-      
-      res.json(analysis);
+      const parsed = extractJson<any>(content);
+      const validIds = new Set(
+        Array.isArray(targetPhrases) ? targetPhrases.map((t: any) => String(t.id)) : []
+      );
+
+      const deployedTargetIds = Array.isArray(parsed?.deployedTargetIds)
+        ? parsed.deployedTargetIds.map(String).filter((id: string) => validIds.has(id))
+        : [];
+
+      const upgrades = Array.isArray(parsed?.upgrades)
+        ? parsed.upgrades.map((u: any) => {
+            const upgraded = String(u?.upgraded || "").trim();
+            const media = buildMediaUrls(String(u?.coreChunk || upgraded), upgraded);
+            return {
+              original: String(u?.original || ""),
+              upgraded,
+              explanation: String(u?.explanation || ""),
+              prosodyMap: String(u?.prosodyMap || upgraded),
+              formality: String(u?.formality || "Professional"),
+              directness: String(u?.directness || "Neutral"),
+              coreChunk: media.coreChunk,
+              youtubeUrl: media.youtubeUrl,
+              youglishUrl: media.youglishUrl,
+            };
+          })
+        : [];
+
+      res.json({
+        cefrEstimate: String(parsed?.cefrEstimate || "B2+"),
+        scores: {
+          lexicalRange: Math.max(1, Math.min(10, Math.round(Number(parsed?.scores?.lexicalRange) || 7))),
+          pragmaticTone: Math.max(1, Math.min(10, Math.round(Number(parsed?.scores?.pragmaticTone) || 7))),
+          naturalFlow: Math.max(1, Math.min(10, Math.round(Number(parsed?.scores?.naturalFlow) || 7))),
+        },
+        toneSummary: String(parsed?.toneSummary || ""),
+        deployedTargetIds,
+        deploymentNote: String(parsed?.deploymentNote || ""),
+        crutchWords: Array.isArray(parsed?.crutchWords)
+          ? parsed.crutchWords.slice(0, 4).map((c: any) => ({
+              word: String(c?.word || ""),
+              count: Math.max(1, Number(c?.count) || 1),
+              alternatives: Array.isArray(c?.alternatives) ? c.alternatives.map(String).slice(0, 3) : [],
+            }))
+          : [],
+        upgrades,
+        modelUsed,
+      });
     } catch (error: any) {
-      console.error("Error analyzing speech:", error);
-      const isRateLimit = error?.status === 429 || error?.message?.includes("quota") || error?.status === 503;
-      res.status(isRateLimit ? 429 : 500).json({ error: isRateLimit ? "Rate limit exceeded. Please try again later." : "Internal server error" });
+      handleAiError(res, error, "Error analyzing speech:");
     }
   });
 
+  // 9. Dialogue & Roleplay Scene Generator
+  async function handleGenerateDialogue(req: express.Request, res: express.Response) {
+    const groq = getGroqClient();
+    if (!groq) {
+      return res.status(503).json({ error: "GROQ_API_KEY is not configured on the server." });
+    }
+
+    try {
+      const { phrases, situation = "Strategic Planning Session", type = "Professional", model } = req.body;
+      if (!phrases || !Array.isArray(phrases) || phrases.length === 0) {
+        return res.status(400).json({ error: "Select at least 1 saved phrase to build a dialogue." });
+      }
+
+      const targetItems = phrases.slice(0, 6).map((p: any, i: number) => `${i + 1}. "${p.target}"`).join("\n");
+
+      const prompt = `Write a vivid, realistic two-person conversation in American English (${type} setting: ${situation}) that weaves ALL of these target phrases smoothly and naturally into the dialogue:
+${targetItems}
+
+Make sure Speaker A initiates naturally and Speaker B (the learner's roleplay seat!) gets to deliver the majority of the target phrases naturally in response, with 8 to 10 total turns alternating A -> B -> A -> B...
+
+Return ONLY a raw JSON object (no markdown fences):
+- "title": short engaging scene title (3-7 words)
+- "settingBrief": 1-2 sentences setting the scene & social dynamic
+- "speakerARole": e.g. "Alex (Product Lead)"
+- "speakerBRole": e.g. "You (Senior Partner)"
+- "turns": array of 8-10 objects in order, each with:
+  - "speaker": "A" | "B"
+  - "text": natural spoken dialogue line (1-3 sentences)
+  - "targetUsed": exact target phrase string from the list if used in this turn, otherwise ""
+  - "deliveryHint": short 2-5 word cue (e.g. "Warm, unhurried", "Pause before pushing back")`;
+
+      const { content, modelUsed } = await runChatCompletion({
+        groq,
+        model,
+        messages: [
+          { role: "system", content: "You are an expert American English dialogue writer and pragmatics coach. Output raw JSON only." },
+          { role: "user", content: prompt },
+        ],
+        temperature: 0.72,
+      });
+
+      const parsed = extractJson<any>(content);
+      const turns = Array.isArray(parsed?.turns)
+        ? parsed.turns.map((t: any, idx: number) => ({
+            speaker: t?.speaker === "B" ? ("B" as const) : t?.speaker === "A" ? ("A" as const) : idx % 2 === 0 ? ("A" as const) : ("B" as const),
+            text: String(t?.text || "").trim(),
+            targetUsed: String(t?.targetUsed || "").trim(),
+            deliveryHint: String(t?.deliveryHint || "").trim(),
+          })).filter((t: any) => t.text.length > 0)
+        : [];
+
+      const speakerARole = String(parsed?.speakerARole || "Speaker A");
+      const speakerBRole = String(parsed?.speakerBRole || "You (Speaker B)");
+      const markdownScript = turns
+        .map((t: any) => `**${t.speaker === "A" ? speakerARole : speakerBRole}:** ${t.text}`)
+        .join("\n\n");
+
+      res.json({
+        title: String(parsed?.title || situation),
+        settingBrief: String(parsed?.settingBrief || ""),
+        speakerARole,
+        speakerBRole,
+        turns,
+        markdownScript,
+        modelUsed,
+      });
+    } catch (error: any) {
+      handleAiError(res, error, "Error generating dialogue:");
+    }
+  }
+
+  app.post("/api/generate-dialogue", handleGenerateDialogue);
   app.post("/api/generate-script", async (req, res) => {
+    // Legacy compatibility wrapper returning { script }
+    const groq = getGroqClient();
+    if (!groq) return res.status(503).json({ error: "GROQ_API_KEY not configured." });
     try {
       const { phrases, situation, type } = req.body;
-      if (!phrases || !Array.isArray(phrases) || phrases.length === 0) {
-        return res.status(400).json({ error: "Missing phrases for script generation" });
-      }
-
-      const phraseList = phrases.map((p: any) => p.target).join(", ");
-      const contextType = type || "Professional";
-      const specificSituation = situation || "Strategic Planning Session";
-      
-      const systemPrompt = "You are an expert communications coach.";
-      const text = `Write a highly polished, natural conversation script between two people that flawlessly weaves in the following advanced English phrases:
-[${phraseList}]
-
-The conversation type is: ${contextType}
-The specific situation/context is: ${specificSituation}
-
-The script should sound like a genuine, appropriate dialogue for this context.
-Make sure the integration of the phrases feels completely natural and native.
-Return the final generated conversation script. Ensure you use Markdown for formatting (bolding the target phrases used).
-CRITICAL: Format the script clearly with speaker names (e.g., **Speaker A:** or **Speaker B:**) and place a blank line between each speaker's line so it renders properly as separate paragraphs in Markdown.`;
-
-      const response = await groq.chat.completions.create({
-        model: "openai/gpt-oss-120b",
+      const phraseList = Array.isArray(phrases) ? phrases.map((p: any) => p.target).join(", ") : "";
+      const { content } = await runChatCompletion({
+        groq,
         messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: text }
-        ]
+          { role: "system", content: "You are an expert communications coach." },
+          {
+            role: "user",
+            content: `Write a natural two-person ${type || "Professional"} dialogue for "${situation || "Strategic Planning Session"}" weaving in: [${phraseList}]. Bold the target phrases and put a blank line between speakers.`,
+          },
+        ],
       });
-
-      res.json({ script: response.choices[0]?.message?.content || "" });
+      res.json({ script: stripThinkTags(content) });
     } catch (error: any) {
-      console.error("Error generating script:", error);
-      const isRateLimit = error?.status === 429 || error?.message?.includes("quota") || error?.status === 503;
-      res.status(isRateLimit ? 429 : 500).json({ error: isRateLimit ? "Rate limit exceeded. Please try again later." : "Internal server error" });
+      handleAiError(res, error, "Error generating script:");
     }
   });
 
+  // 10. Interactive Roleplay Turn Coach
+  app.post("/api/roleplay-coach", async (req, res) => {
+    const groq = getGroqClient();
+    if (!groq) {
+      return res.status(503).json({ error: "GROQ_API_KEY is not configured on the server." });
+    }
+
+    try {
+      const {
+        situation,
+        speakerARole,
+        speakerBRole,
+        previousLineA,
+        expectedLineB,
+        targetUsed,
+        learnerSpokenB,
+        model,
+      } = req.body;
+
+      if (!learnerSpokenB || !String(learnerSpokenB).trim()) {
+        return res.status(400).json({ error: "Missing your spoken/typed response" });
+      }
+
+      const prompt = `You are coaching a learner playing "${speakerBRole || "Speaker B"}" in a live roleplay (${situation || "Conversation"}).
+${speakerARole || "Speaker A"} just said:
+"${previousLineA || ""}"
+
+Reference native line for this turn:
+"${expectedLineB || ""}"
+${targetUsed ? `Target phrase to practice here: "${targetUsed}"` : ""}
+
+The learner responded:
+"${learnerSpokenB}"
+
+Grade their response fairly for conversational flow, register, and naturalness (accepting organic improvisation!).
+Return ONLY raw JSON:
+- "score": integer 1-10
+- "usedTargetWell": boolean (true if they naturally landed the target phrase or an equally C1/C2 equivalent, or if no target was required)
+- "naturalnessFeedback": 1-2 crisp, encouraging sentences on how their line sounded to a native ear
+- "nativePolish": 1 natural, slightly sharper version they can hear and echo`;
+
+      const { content } = await runChatCompletion({
+        groq,
+        model,
+        messages: [
+          { role: "system", content: "You are a warm, sharp C1/C2 conversation coach. Output raw JSON only." },
+          { role: "user", content: prompt },
+        ],
+        temperature: 0.45,
+      });
+
+      const parsed = extractJson<any>(content);
+      res.json({
+        score: Math.max(1, Math.min(10, Math.round(Number(parsed?.score) || 7))),
+        usedTargetWell: Boolean(parsed?.usedTargetWell),
+        naturalnessFeedback: String(parsed?.naturalnessFeedback || ""),
+        nativePolish: String(parsed?.nativePolish || expectedLineB || ""),
+      });
+    } catch (error: any) {
+      handleAiError(res, error, "Error in roleplay coach:");
+    }
+  });
+
+  // 11. News Context Finder (Resilient fallback when WORLD_NEWS_API_KEY is unset)
   app.post("/api/news", async (req, res) => {
     try {
       const { query } = req.body;
       if (!query) {
         return res.status(400).json({ error: "Missing search query" });
       }
-      
-      const apiKey = process.env.WORLD_NEWS_API_KEY;
+
+      const googleNewsUrl = `https://news.google.com/search?q=${encodeURIComponent(`"${query}"`)}&hl=en-US&gl=US&ceid=US:en`;
+      const apiKey = process.env.WORLD_NEWS_API_KEY?.trim();
       if (!apiKey) {
-        return res.status(500).json({ error: "World News API key not configured" });
+        return res.json({ url: null, title: null, googleNewsUrl, fallback: true });
       }
 
-      const response = await fetch(`https://api.worldnewsapi.com/search-news?text=${encodeURIComponent(query)}&api-key=${apiKey}&number=1`);
-      
+      const response = await fetch(
+        `https://api.worldnewsapi.com/search-news?text=${encodeURIComponent(query)}&api-key=${apiKey}&number=1`
+      );
       if (!response.ok) {
-        throw new Error(`News API failed with status ${response.status}`);
+        return res.json({ url: null, title: null, googleNewsUrl, fallback: true });
       }
 
-      const data = await response.json();
-      
-      if (data && data.news && data.news.length > 0) {
+      const data: any = await response.json();
+      if (data?.news?.length > 0) {
         const article = data.news[0];
-        return res.json({ title: article.title, url: article.url });
-      } else {
-        return res.json({ url: null });
+        return res.json({ title: article.title, url: article.url, googleNewsUrl, fallback: false });
       }
+      return res.json({ url: null, title: null, googleNewsUrl, fallback: true });
     } catch (error: any) {
       console.error("Error finding news:", error);
-      res.status(500).json({ error: "Internal server error" });
+      const query = String(req.body?.query || "");
+      return res.json({
+        url: null,
+        title: null,
+        googleNewsUrl: `https://news.google.com/search?q=${encodeURIComponent(query)}&hl=en-US&gl=US&ceid=US:en`,
+        fallback: true,
+      });
     }
   });
 
-  // Vite middleware for development
+  // Vite middleware for development or static dist/ in production
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -233,11 +1748,10 @@ CRITICAL: Format the script clearly with speaker names (e.g., **Speaker A:** or 
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.join(process.cwd(), 'dist');
+    const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
-    // Support Express v4 syntax
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    app.get("*", (_req, res) => {
+      res.sendFile(path.join(distPath, "index.html"));
     });
   }
 
