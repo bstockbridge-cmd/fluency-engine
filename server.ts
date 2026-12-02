@@ -498,9 +498,6 @@ function parseWavChunks(buf: Buffer): {
 
 function buildMergedWav(parts: Array<{ buf: Buffer; pauseAfterMs: number }>): Buffer {
   if (parts.length === 0) return Buffer.alloc(0);
-  if (parts.length === 1 && parts[0].pauseAfterMs <= 80) {
-    return parts[0].buf;
-  }
 
   const parsed = parts.map((p) => ({
     ...parseWavChunks(p.buf),
@@ -520,10 +517,19 @@ function buildMergedWav(parts: Array<{ buf: Buffer; pauseAfterMs: number }>): Bu
     }
   }
 
-  const totalPcmLength = pcmBuffers.reduce((acc, b) => acc + b.length, 0);
+  const rawMergedPcm = Buffer.concat(pcmBuffers);
+  let finalPcm: Buffer;
+  if (bitsPerSample === 16 && numChannels === 1) {
+    finalPcm = cleanPcm16LE(rawMergedPcm, sampleRate);
+  } else {
+    const silenceTail = Buffer.alloc(Math.round(sampleRate * 0.06) * blockAlign);
+    finalPcm = Buffer.concat([rawMergedPcm, silenceTail]);
+  }
+  const finalPcmLength = finalPcm.length;
+
   const header = Buffer.alloc(20 + fmtChunk.length);
   header.write("RIFF", 0, "ascii");
-  header.writeUInt32LE(12 + fmtChunk.length + 8 + totalPcmLength, 4);
+  header.writeUInt32LE(12 + fmtChunk.length + 8 + finalPcmLength, 4);
   header.write("WAVE", 8, "ascii");
   header.write("fmt ", 12, "ascii");
   header.writeUInt32LE(fmtChunk.length, 16);
@@ -531,9 +537,9 @@ function buildMergedWav(parts: Array<{ buf: Buffer; pauseAfterMs: number }>): Bu
 
   const dataHeader = Buffer.alloc(8);
   dataHeader.write("data", 0, "ascii");
-  dataHeader.writeUInt32LE(totalPcmLength, 4);
+  dataHeader.writeUInt32LE(finalPcmLength, 4);
 
-  return Buffer.concat([header, dataHeader, ...pcmBuffers]);
+  return Buffer.concat([header, dataHeader, finalPcm]);
 }
 
 // ---------- Gemini 3.8 Flash TTS Engine ----------
@@ -541,12 +547,103 @@ function buildMergedWav(parts: Array<{ buf: Buffer; pauseAfterMs: number }>): Bu
 const GEMINI_TTS_CACHE_MAX = 80;
 const geminiTtsCache = new Map<string, { wav: Buffer; modelUsed: string }>();
 
+export function cleanPcm16LE(rawPcm: Buffer, sampleRate = 24000): Buffer {
+  const alignedLen = rawPcm.length - (rawPcm.length % 2);
+  if (alignedLen < 4) return Buffer.alloc(0);
+
+  const buf = Buffer.allocUnsafe(alignedLen);
+  rawPcm.copy(buf, 0, 0, alignedLen);
+
+  const totalSamples = alignedLen / 2;
+  const frameSamples = Math.max(1, Math.round(sampleRate * 0.01));
+  const scanSamples = Math.min(totalSamples, Math.round(sampleRate * 0.4));
+  const scanStartSample = totalSamples - scanSamples;
+  const minKeepSamples = Math.max(1, Math.floor(totalSamples * 0.4));
+
+  const frames: Array<{ start: number; end: number; rms: number; zcr: number }> = [];
+  for (let start = scanStartSample; start < totalSamples; start += frameSamples) {
+    const end = Math.min(totalSamples, start + frameSamples);
+    const count = end - start;
+    if (count <= 1) continue;
+    let sumSq = 0;
+    let zc = 0;
+    let prev = buf.readInt16LE(start * 2) / 32768;
+    sumSq += prev * prev;
+    for (let s = start + 1; s < end; s++) {
+      const val = buf.readInt16LE(s * 2) / 32768;
+      sumSq += val * val;
+      if ((val >= 0 && prev < 0) || (val < 0 && prev >= 0)) zc++;
+      prev = val;
+    }
+    frames.push({
+      start,
+      end,
+      rms: Math.sqrt(sumSq / count),
+      zcr: zc / (count - 1),
+    });
+  }
+
+  let trimSample = totalSamples;
+
+  // 1. Detect a quiet gap (>= 20ms) followed by a late EOS static burst in the last 400ms
+  for (let i = 0; i <= frames.length - 3; i++) {
+    if (frames[i].rms < 0.015 && frames[i + 1].rms < 0.015) {
+      const gapStart = frames[i].start;
+      let j = i + 2;
+      while (j < frames.length && frames[j].rms < 0.015) j++;
+      if (j < frames.length) {
+        const tailFrames = frames.slice(j);
+        const tailDurationMs = ((totalSamples - frames[j].start) / sampleRate) * 1000;
+        const maxTailRms = Math.max(...tailFrames.map((f) => f.rms));
+        const maxTailZcr = Math.max(...tailFrames.map((f) => f.zcr));
+        const isNoiseBurst =
+          (maxTailRms > 0.04 && maxTailZcr > 0.22) ||
+          (tailDurationMs <= 180 && maxTailRms > 0.06);
+        if (isNoiseBurst) {
+          trimSample = Math.max(minKeepSamples, gapStart);
+          break;
+        }
+      }
+    }
+  }
+
+  // 2. Strip extreme high-ZCR static spikes right at the final 60ms
+  const finalScanStartIdx = Math.max(0, frames.length - 6);
+  for (let idx = frames.length - 1; idx >= finalScanStartIdx; idx--) {
+    const f = frames[idx];
+    if (f.end <= trimSample && f.zcr > 0.4 && f.rms > 0.08) {
+      trimSample = Math.max(minKeepSamples, f.start);
+    } else if (f.end <= trimSample) {
+      break;
+    }
+  }
+
+  // 3. Apply click-free 10ms fade-in and 30ms fade-out to exact 0
+  const fadeInSamples = Math.min(Math.floor(trimSample / 2), Math.round(sampleRate * 0.01));
+  for (let i = 0; i < fadeInSamples; i++) {
+    const g = i / fadeInSamples;
+    buf.writeInt16LE(Math.round(buf.readInt16LE(i * 2) * g), i * 2);
+  }
+
+  const fadeOutSamples = Math.min(Math.floor(trimSample / 2), Math.round(sampleRate * 0.03));
+  for (let i = 0; i < fadeOutSamples; i++) {
+    const sampleIdx = trimSample - fadeOutSamples + i;
+    const g = 1 - (i + 1) / fadeOutSamples;
+    buf.writeInt16LE(Math.round(buf.readInt16LE(sampleIdx * 2) * g), sampleIdx * 2);
+  }
+
+  // 4. Append 60ms of clean digital zero silence
+  const silencePad = Buffer.alloc(Math.round(sampleRate * 0.06) * 2);
+  return Buffer.concat([buf.subarray(0, trimSample * 2), silencePad]);
+}
+
 function pcmToWavBuffer(pcmBuffer: Buffer, sampleRate = 24000): Buffer {
+  const cleanedPcm = cleanPcm16LE(pcmBuffer, sampleRate);
   const numChannels = 1;
   const bitsPerSample = 16;
   const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
   const blockAlign = (numChannels * bitsPerSample) / 8;
-  const dataSize = pcmBuffer.length;
+  const dataSize = cleanedPcm.length;
 
   const header = Buffer.alloc(44);
   header.write("RIFF", 0, "ascii");
@@ -563,14 +660,14 @@ function pcmToWavBuffer(pcmBuffer: Buffer, sampleRate = 24000): Buffer {
   header.write("data", 36, "ascii");
   header.writeUInt32LE(dataSize, 40);
 
-  return Buffer.concat([header, pcmBuffer]);
+  return Buffer.concat([header, cleanedPcm]);
 }
 
 async function synthesizeWithGeminiTts(
   text: string,
   voice: string,
   audition = false,
-  speedHint: "normal" | "slow" = "normal"
+  _speedHint: "normal" | "slow" = "normal"
 ): Promise<{ wav: Buffer; cacheHit: boolean; modelUsed: string }> {
   const gemini = getGeminiClient();
   if (!gemini) {
@@ -578,29 +675,26 @@ async function synthesizeWithGeminiTts(
   }
 
   const geminiVoice = resolveGeminiVoice(voice);
-  const spokenScript = text
+  let spokenScript = text
     .replace(/‿/g, " ")
-    .replace(/\s*\/\s*/g, " [short pause] ")
+    .replace(/\s*\/\s*/g, ", ")
     .replace(/\*\*/g, "")
-    .replace(/\[(PAUSE|BREATHE)\]/gi, " [short pause] ")
-    .replace(/\[SLOW DOWN\]/gi, " [slow] ")
-    .replace(/\[(EMPHASIS|SMILE)\]/gi, " ")
+    .replace(/\[(PAUSE|BREATHE|EMPHASIS|SLOW DOWN|SMILE)\]/gi, " ")
     .replace(/\s+/g, " ")
     .trim();
+
+  if (spokenScript && !/[.!?]$/.test(spokenScript)) {
+    spokenScript += ".";
+  }
 
   const preferLite = audition || spokenScript.length <= 220;
   const candidateModels = preferLite
     ? ([GEMINI_TTS_MODELS[1], GEMINI_TTS_MODELS[0], GEMINI_TTS_MODELS[2]] as const)
     : GEMINI_TTS_MODELS;
 
-  const deliveryDirection =
-    speedHint === "slow"
-      ? "Speak slowly and clearly at ~0.8x pace with natural American English sentence stress, thought-group pauses, and smooth linking so an English learner can shadow along:"
-      : "Speak naturally as a fluent, warm American English speaker with crisp rhythm and natural sentence stress:";
-
   let lastError: any = null;
   for (const modelCandidate of candidateModels) {
-    const cacheKey = `${modelCandidate}::${geminiVoice}::${speedHint}::${spokenScript}`;
+    const cacheKey = `${modelCandidate}::${geminiVoice}::${spokenScript}`;
     const cached = geminiTtsCache.get(cacheKey);
     if (cached) {
       geminiTtsCache.delete(cacheKey);
@@ -614,7 +708,7 @@ async function synthesizeWithGeminiTts(
         contents: [
           {
             role: "user",
-            parts: [{ text: `${deliveryDirection}\n\n${spokenScript}` }],
+            parts: [{ text: spokenScript }],
           },
         ],
         config: {
@@ -635,9 +729,20 @@ async function synthesizeWithGeminiTts(
 
       for (const part of parts) {
         if (part.inlineData?.data) {
-          const rateMatch = String(part.inlineData.mimeType || "").match(/rate=(\d+)/i);
-          if (rateMatch) sampleRate = Number(rateMatch[1]) || 24000;
-          pcmChunks.push(Buffer.from(part.inlineData.data, "base64"));
+          const decoded = Buffer.from(part.inlineData.data, "base64");
+          if (
+            decoded.length >= 44 &&
+            decoded.toString("ascii", 0, 4) === "RIFF" &&
+            decoded.toString("ascii", 8, 12) === "WAVE"
+          ) {
+            const parsedWav = parseWavChunks(decoded);
+            sampleRate = parsedWav.sampleRate || sampleRate;
+            pcmChunks.push(parsedWav.dataChunk);
+          } else {
+            const rateMatch = String(part.inlineData.mimeType || "").match(/rate=(\d+)/i);
+            if (rateMatch) sampleRate = Number(rateMatch[1]) || 24000;
+            pcmChunks.push(decoded);
+          }
         }
       }
 
@@ -1046,8 +1151,8 @@ Return ONLY a raw JSON object (no markdown fences) with:
         return await sendGeminiAudio();
       }
 
-      // Day-1 improvement: route long text (> 1000 chars) or slow-shadowing requests straight to Gemini when configured
-      if (safeProvider === "auto" && isGeminiConfigured() && (text.length > 1000 || safeSpeed === "slow")) {
+      // Day-1 improvement: route long text (> 1000 chars) straight to Gemini when configured
+      if (safeProvider === "auto" && isGeminiConfigured() && text.length > 1000) {
         return await sendGeminiAudio();
       }
 

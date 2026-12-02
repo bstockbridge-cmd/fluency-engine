@@ -118,6 +118,12 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
       stopAudio();
       const audio = new Audio(url);
       audio.playbackRate = rate;
+      if ("preservesPitch" in audio) {
+        (audio as any).preservesPitch = true;
+      }
+      if ("webkitPreservesPitch" in audio) {
+        (audio as any).webkitPreservesPitch = true;
+      }
       audioRef.current = audio;
       setIsPlayingNative(true);
       audio.onended = () => {
@@ -154,11 +160,11 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
       return;
     }
 
-    const existing = audioCache[mode];
+    const playbackRate = mode === "slow" ? 0.8 : 1;
+    const existing = audioCache.normal || audioCache.slow;
     if (existing) {
       setLastMeta({ provider: existing.provider, voice: existing.voice });
-      const rate = mode === "slow" && existing.provider.includes("orpheus") ? 0.85 : 1;
-      await playUrl(existing.blobUrl, rate);
+      await playUrl(existing.blobUrl, playbackRate);
       return;
     }
 
@@ -170,15 +176,14 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
         voice,
         provider: settings.ttsProvider,
         audition: plainText.length <= 220,
-        speedHint: mode,
+        speedHint: "normal",
       });
-      setAudioCache((prev) => ({ ...prev, [mode]: res }));
+      setAudioCache((prev) => ({ ...prev, normal: res }));
       setLastMeta({ provider: res.provider, voice: res.voice });
-      const rate = mode === "slow" && res.provider.includes("orpheus") ? 0.85 : 1;
-      await playUrl(res.blobUrl, rate);
+      await playUrl(res.blobUrl, playbackRate);
     } catch (err: any) {
       onNotify(`${err?.message || "Neural voice unavailable"} — using browser voice fallback.`, "info");
-      speakBrowserFallback(plainText, mode === "slow" ? 0.82 : 1);
+      speakBrowserFallback(plainText, mode === "slow" ? 0.8 : 1);
     } finally {
       setLoadingMode(null);
     }

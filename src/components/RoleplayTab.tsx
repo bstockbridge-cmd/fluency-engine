@@ -196,6 +196,9 @@ export const RoleplayTab: React.FC<RoleplayTabProps> = ({
       setDialogueAudio(res);
       const audio = new Audio(res.blobUrl);
       audio.playbackRate = playbackSpeed;
+      if ("preservesPitch" in audio) {
+        (audio as any).preservesPitch = true;
+      }
       fullAudioRef.current = audio;
       audio.onended = () => setIsPlayingFull(false);
       audio.onerror = () => setIsPlayingFull(false);
