@@ -27,7 +27,7 @@ import {
 } from "../types/fluency";
 import { QUICK_TRY_EXAMPLES, STARTER_PHRASE_PACK } from "../data/fluencyData";
 import { createInitialSrs, isPhraseDue } from "../utils/srs";
-import { compressImageToDataUrl } from "../utils/clipboard";
+import { buildSearchLinks, compressImageToDataUrl } from "../utils/clipboard";
 import {
   extractWildPhrases,
   findNewsContext,
@@ -178,8 +178,27 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
     if (v) setEditedTarget(v.nativeAlternative);
   };
 
+  const activeSearchLinks = useMemo(() => {
+    if (!selectedVariant) return null;
+    const trimmedEdited = editedTarget.trim();
+    if (trimmedEdited && trimmedEdited !== selectedVariant.nativeAlternative.trim()) {
+      return buildSearchLinks(trimmedEdited);
+    }
+    const fallback = buildSearchLinks(
+      selectedVariant.nativeAlternative,
+      selectedVariant.coreChunk
+    );
+    return {
+      coreChunk: fallback.coreChunk,
+      searchPhrase: fallback.searchPhrase,
+      youtubeUrl: selectedVariant.youtubeUrl || fallback.youtubeUrl,
+      youglishUrl: selectedVariant.youglishUrl || fallback.youglishUrl,
+    };
+  }, [selectedVariant, editedTarget]);
+
   const handleSaveUpgraded = () => {
     if (!original.trim() || !editedTarget.trim() || !selectedVariant) return;
+    const links = activeSearchLinks || buildSearchLinks(editedTarget.trim(), selectedVariant.coreChunk);
 
     const entry: PhraseEntry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -189,15 +208,15 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
       formality: selectedVariant.formality,
       directness: selectedVariant.directness,
       intent: selectedVariant.intent,
-      coreChunk: selectedVariant.coreChunk,
+      coreChunk: links.coreChunk,
       prosodyMap: selectedVariant.prosodyMap,
       socialSubtext: selectedVariant.socialSubtext,
       notes: selectedVariant.linguisticNotes,
       anchor: anchor.trim(),
       memoryPrompt: spectrum?.memoryPrompt || "",
       contextExamples: selectedVariant.contextExamples || [],
-      media: selectedVariant.youtubeUrl,
-      youglishMedia: selectedVariant.youglishUrl,
+      media: links.youtubeUrl,
+      youglishMedia: links.youglishUrl,
       dateAdded: new Date().toLocaleDateString(),
       mastery: 10,
       srs: createInitialSrs(),
@@ -340,14 +359,19 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
   };
 
   const saveEdit = (id: string) => {
-    if (!editDraft.target.trim()) return;
+    const trimmedTarget = editDraft.target.trim();
+    if (!trimmedTarget) return;
+    const links = buildSearchLinks(trimmedTarget);
     onUpdatePhrase(id, {
-      original: editDraft.original.trim() || editDraft.target.trim(),
-      target: editDraft.target.trim(),
+      original: editDraft.original.trim() || trimmedTarget,
+      target: trimmedTarget,
       anchor: editDraft.anchor.trim(),
       formality: editDraft.formality,
       directness: editDraft.directness,
       registerLabel: `${editDraft.formality} · ${editDraft.directness}`,
+      coreChunk: links.coreChunk,
+      media: links.youtubeUrl,
+      youglishMedia: links.youglishUrl,
     });
     setEditingId(null);
     onNotify("Phrase updated.", "success");
@@ -631,18 +655,20 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
                   <div className="flex flex-col gap-2">
                     <div className="flex gap-2">
                       <a
-                        href={selectedVariant.youglishUrl}
+                        href={activeSearchLinks?.youglishUrl || selectedVariant.youglishUrl}
                         target="_blank"
                         rel="noopener noreferrer"
+                        title={`Search YouGlish for "${activeSearchLinks?.searchPhrase || selectedVariant.coreChunk}"`}
                         className="flex-1 bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-300 text-xs font-bold py-2 px-3 rounded-xl transition-colors flex items-center justify-center"
                       >
                         <Mic className="w-3.5 h-3.5 mr-1.5 text-yellow-400" />
                         YouGlish
                       </a>
                       <a
-                        href={selectedVariant.youtubeUrl}
+                        href={activeSearchLinks?.youtubeUrl || selectedVariant.youtubeUrl}
                         target="_blank"
                         rel="noopener noreferrer"
+                        title={`Search YouTube for "${activeSearchLinks?.searchPhrase || selectedVariant.coreChunk}"`}
                         className="flex-1 bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-300 text-xs font-bold py-2 px-3 rounded-xl transition-colors flex items-center justify-center"
                       >
                         <Search className="w-3.5 h-3.5 mr-1.5 text-yellow-400" />
@@ -1015,6 +1041,7 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
                             href={phrase.youglishMedia}
                             target="_blank"
                             rel="noreferrer"
+                            title={`Search YouGlish for "${phrase.coreChunk || phrase.target}"`}
                             className="text-neutral-400 hover:text-yellow-400 inline-flex items-center gap-1"
                           >
                             <ExternalLink className="w-3 h-3" /> YouGlish
@@ -1023,6 +1050,7 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
                             href={phrase.media}
                             target="_blank"
                             rel="noreferrer"
+                            title={`Search YouTube for "${phrase.coreChunk || phrase.target}"`}
                             className="text-neutral-400 hover:text-yellow-400 inline-flex items-center gap-1"
                           >
                             <ExternalLink className="w-3 h-3" /> YouTube

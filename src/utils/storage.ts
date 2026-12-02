@@ -1,4 +1,5 @@
 import { FluencySettings, PhraseEntry, StudyStats } from "../types/fluency";
+import { buildSearchLinks, isGenericSearchChunk } from "./clipboard";
 import { createInitialSrs } from "./srs";
 
 const PHRASES_KEY = "fluencyEngine.v2.phrases";
@@ -32,15 +33,6 @@ function yesterdayIsoDate(now = Date.now()): string {
   return todayIsoDate(now - 24 * 60 * 60 * 1000);
 }
 
-function deriveCoreChunkFallback(target: string): string {
-  const clean = String(target || "")
-    .replace(/[*_`‿/]/g, " ")
-    .replace(/[.,?!]/g, "")
-    .trim();
-  const words = clean.split(/\s+/).filter(Boolean);
-  return words.slice(0, 5).join(" ");
-}
-
 function extractProsodyFromLegacyNotes(notes: string): { prosodyMap: string; cleanNotes: string } {
   if (!notes) return { prosodyMap: "", cleanNotes: "" };
   const prosodyMatch = notes.match(/Prosody:\s*([^\n]+)/i);
@@ -59,7 +51,11 @@ export function normalizePhraseEntry(raw: any): PhraseEntry | null {
   if (!target && !original) return null;
 
   const { prosodyMap: legacyProsody, cleanNotes } = extractProsodyFromLegacyNotes(String(raw.notes || ""));
-  const coreChunk = String(raw.coreChunk || "").trim() || deriveCoreChunkFallback(target || original);
+  const resolvedTarget = target || original;
+  const rawCore = String(raw.coreChunk || "").trim();
+  const hasBadStoredLinks = !rawCore || isGenericSearchChunk(rawCore);
+  const derivedLinks = buildSearchLinks(resolvedTarget, rawCore);
+  const coreChunk = hasBadStoredLinks ? derivedLinks.coreChunk : rawCore;
   const srs = raw.srs && typeof raw.srs === "object"
     ? {
         stage: raw.srs.stage || "new",
@@ -93,11 +89,9 @@ export function normalizePhraseEntry(raw: any): PhraseEntry | null {
           .map((c: any) => ({ setting: String(c.setting || "Context"), line: String(c.line) }))
       : [],
     media:
-      String(raw.media || "") ||
-      `https://www.youtube.com/results?search_query=${encodeURIComponent(`"${coreChunk}" English phrase`)}`,
+      (!hasBadStoredLinks && String(raw.media || "")) || derivedLinks.youtubeUrl,
     youglishMedia:
-      String(raw.youglishMedia || "") ||
-      `https://youglish.com/pronounce/${encodeURIComponent(coreChunk)}/english/us`,
+      (!hasBadStoredLinks && String(raw.youglishMedia || "")) || derivedLinks.youglishUrl,
     newsUrl: raw.newsUrl ?? null,
     newsTitle: raw.newsTitle ?? null,
     googleNewsUrl: raw.googleNewsUrl ?? null,

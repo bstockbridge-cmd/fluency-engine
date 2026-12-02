@@ -249,3 +249,85 @@ export function printOrDownloadStudySheet(phrases: PhraseEntry[]): "printed" | "
   downloadFile(html, `fluency-engine-study-sheet-${dateStr}.html`, "text/html;charset=utf-8");
   return "downloaded";
 }
+
+const GENERIC_CHUNKS = new Set([
+  "i think",
+  "i feel",
+  "i want",
+  "i need",
+  "i would",
+  "i guess",
+  "i believe",
+  "you are",
+  "you're",
+  "you should",
+  "we need",
+  "we should",
+  "we can",
+  "we could",
+  "it is",
+  "it's",
+  "this is",
+  "that is",
+  "there is",
+  "there's",
+  "in my opinion",
+  "to be honest",
+  "actually i",
+  "i wonder if",
+  "just wanted to",
+]);
+
+function stripPhraseNoise(text: string): string {
+  return String(text || "")
+    .replace(/["`*‿/]/g, " ")
+    .replace(/\[(PAUSE|BREATHE|EMPHASIS|SLOW DOWN|SMILE)\]/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[.,?!;:]+|[.,?!;:]+$/g, "")
+    .trim();
+}
+
+export function isGenericSearchChunk(candidate: string): boolean {
+  const clean = stripPhraseNoise(candidate);
+  const words = clean.split(/\s+/).filter(Boolean);
+  if (words.length < 2) return true;
+  return GENERIC_CHUNKS.has(clean.toLowerCase());
+}
+
+export function buildSearchLinks(
+  targetPhrase: string,
+  coreChunk?: string
+): {
+  coreChunk: string;
+  searchPhrase: string;
+  youtubeUrl: string;
+  youglishUrl: string;
+} {
+  const cleanFull = stripPhraseNoise(targetPhrase);
+  const fullWords = cleanFull.split(/\s+/).filter(Boolean);
+  const cleanCandidate = coreChunk && !isGenericSearchChunk(coreChunk) ? stripPhraseNoise(coreChunk) : "";
+
+  let searchPhrase = cleanFull;
+  if (fullWords.length > 6) {
+    if (cleanCandidate) {
+      searchPhrase = cleanCandidate;
+    } else {
+      const stripped = cleanFull
+        .replace(
+          /^(?:well,?\s+|honestly,?\s+|actually,?\s+|just\s+|i\s+wonder\s+if\s+we\s+might\s+want\s+to\s+|i\s+wonder\s+if\s+we\s+might\s+|i\s+wonder\s+if\s+|i\s+think\s+that\s+|i\s+think\s+|maybe\s+we\s+could\s+|we\s+might\s+want\s+to\s+|let's\s+make\s+sure\s+we're\s+)/i,
+          ""
+        )
+        .trim();
+      const base = stripped.split(/\s+/).filter(Boolean).length >= 2 ? stripped : cleanFull;
+      searchPhrase = base.split(/\s+/).slice(0, 6).join(" ");
+    }
+  }
+
+  return {
+    coreChunk: cleanCandidate || searchPhrase,
+    searchPhrase,
+    youtubeUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(`"${searchPhrase}"`)}`,
+    youglishUrl: `https://youglish.com/pronounce/${encodeURIComponent(searchPhrase)}/english/us`,
+  };
+}

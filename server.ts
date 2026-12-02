@@ -173,22 +173,104 @@ function handleAiError(res: express.Response, error: any, fallbackMessage: strin
   return res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
 }
 
-function buildMediaUrls(coreChunk: string, fallbackPhrase: string): {
+const GENERIC_SEARCH_CHUNKS = new Set([
+  "i think",
+  "i feel",
+  "i want",
+  "i need",
+  "i would",
+  "i guess",
+  "i believe",
+  "you are",
+  "you're",
+  "you should",
+  "we need",
+  "we should",
+  "we can",
+  "we could",
+  "it is",
+  "it's",
+  "this is",
+  "that is",
+  "there is",
+  "there's",
+  "in my opinion",
+  "to be honest",
+  "actually i",
+  "i wonder if",
+  "just wanted to",
+]);
+
+function stripPhraseNoise(text: string): string {
+  return String(text || "")
+    .replace(/["`*‿/]/g, " ")
+    .replace(/\[(PAUSE|BREATHE|EMPHASIS|SLOW DOWN|SMILE)\]/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[.,?!;:]+|[.,?!;:]+$/g, "")
+    .trim();
+}
+
+function isUsableSearchQuery(candidate: string): boolean {
+  const clean = stripPhraseNoise(candidate);
+  if (!clean) return false;
+  const words = clean.split(/\s+/).filter(Boolean);
+  if (words.length < 2) return false;
+  return !GENERIC_SEARCH_CHUNKS.has(clean.toLowerCase());
+}
+
+function extractMeaningfulClauseFallback(fullPhrase: string): string {
+  const clean = stripPhraseNoise(fullPhrase);
+  if (!clean) return "";
+  const stripped = clean
+    .replace(
+      /^(?:well,?\s+|honestly,?\s+|actually,?\s+|just\s+|i\s+wonder\s+if\s+we\s+might\s+want\s+to\s+|i\s+wonder\s+if\s+we\s+might\s+|i\s+wonder\s+if\s+|i\s+think\s+that\s+|i\s+think\s+|maybe\s+we\s+could\s+|we\s+might\s+want\s+to\s+|let's\s+make\s+sure\s+we're\s+)/i,
+      ""
+    )
+    .trim();
+  const base = stripped.split(/\s+/).filter(Boolean).length >= 2 ? stripped : clean;
+  const clauses = base.split(/[,;—–]+/).map((s) => s.trim()).filter(Boolean);
+  const picked = clauses.find((c) => c.split(/\s+/).length >= 2) || base;
+  return picked.split(/\s+/).slice(0, 6).join(" ");
+}
+
+export function buildMediaUrls(params: {
+  nativePhrase: string;
+  coreChunk?: string;
+  youglishQuery?: string;
+  youtubeQuery?: string;
+}): {
   coreChunk: string;
   youtubeUrl: string;
   youglishUrl: string;
 } {
-  const cleanedChunk = String(coreChunk || fallbackPhrase || "")
-    .replace(/["`*‿/]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  const cleanYouglish = cleanedChunk.replace(/[.,?!;:]/g, "").trim();
+  const cleanFull = stripPhraseNoise(params.nativePhrase);
+  const fullWords = cleanFull.split(/\s+/).filter(Boolean);
+
+  let finalYouglish = "";
+  let finalYoutube = "";
+
+  if (fullWords.length > 0 && fullWords.length <= 6) {
+    finalYouglish = cleanFull;
+    finalYoutube = cleanFull;
+  } else {
+    const cleanChunk = isUsableSearchQuery(params.coreChunk || "") ? stripPhraseNoise(params.coreChunk!) : "";
+    const cleanYg = isUsableSearchQuery(params.youglishQuery || "") ? stripPhraseNoise(params.youglishQuery!) : "";
+    const cleanYt = isUsableSearchQuery(params.youtubeQuery || "") ? stripPhraseNoise(params.youtubeQuery!) : "";
+    const fallback = extractMeaningfulClauseFallback(cleanFull);
+
+    finalYouglish = cleanYg || cleanChunk || fallback || cleanFull;
+    finalYoutube = cleanYt || cleanChunk || fallback || cleanFull;
+  }
+
+  const coreChunk = isUsableSearchQuery(params.coreChunk || "")
+    ? stripPhraseNoise(params.coreChunk!)
+    : finalYouglish;
+
   return {
-    coreChunk: cleanedChunk,
-    youtubeUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(
-      `"${cleanedChunk}" English phrase`
-    )}`,
-    youglishUrl: `https://youglish.com/pronounce/${encodeURIComponent(cleanYouglish)}/english/us`,
+    coreChunk,
+    youtubeUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(`"${finalYoutube}"`)}`,
+    youglishUrl: `https://youglish.com/pronounce/${encodeURIComponent(finalYouglish)}/english/us`,
   };
 }
 
@@ -855,7 +937,6 @@ ${registerInstruction}
 Return ONLY a raw JSON object (no markdown fences) with:
 - "originalDiagnosis": 1 concise plain-English sentence explaining why the original phrase sounds overly blunt, textbook, or non-native.
 - "memoryPrompt": 1 warm, specific question asking the learner to connect this phrase to a real moment in their life (e.g., "Think of a recent meeting where someone pushed an unrealistic deadline—who were you talking to?").
-- "coreChunk": the central 2-5 word idiomatic chunk or collocation shared or anchored here (e.g., "get on the same page" or "revisit the timeline") suitable for dictionary/video lookup.
 - "variants": an array of exactly 3 objects, each with:
   - "id": short slug ("v1", "v2", "v3")
   - "registerLabel": concise 2-3 word label
@@ -863,6 +944,9 @@ Return ONLY a raw JSON object (no markdown fences) with:
   - "directness": "Direct" | "Neutral" | "Diplomatic"
   - "intent": "Explain" | "Persuade" | "Push Back" | "Soften"
   - "nativeAlternative": natural, spoken C1/C2 American English phrasing
+  - "coreChunk": the key 3-6 word reusable expression inside THIS specific variant (NEVER generic sentence starters like "I think" or "we need"). If the full nativeAlternative is 6 words or fewer, use the full nativeAlternative.
+  - "youglishQuery": the exact natural phrase to look up on YouGlish for THIS variant (if nativeAlternative is <= 6 words, use the full sentence; if longer, use the complete 3-6 word idiomatic chunk).
+  - "youtubeQuery": the exact natural phrase to search on YouTube in quotes to hear native speakers saying THIS expression.
   - "socialSubtext": 1 short sentence describing how a native listener emotionally perceives this phrasing
   - "prosodyMap": the exact nativeAlternative marked up for rhythm: **BOLD** the primary stressed words, use " / " between natural thought-group pauses, and use "‿" between connected-speech links (e.g., "kind‿of").
   - "linguisticNotes": 1-2 crisp sentences explaining the idiom, softener, phrasal verb, or connected speech feature.
@@ -884,11 +968,15 @@ Return ONLY a raw JSON object (no markdown fences) with:
 
       const parsed = extractJson<any>(content);
       const rawVariants = Array.isArray(parsed?.variants) ? parsed.variants : [];
-      const globalChunk = String(parsed?.coreChunk || "").trim();
 
       const variants = rawVariants.slice(0, 3).map((v: any, idx: number) => {
         const nativeAlt = String(v?.nativeAlternative || "").trim();
-        const media = buildMediaUrls(globalChunk || nativeAlt, nativeAlt);
+        const media = buildMediaUrls({
+          nativePhrase: nativeAlt,
+          coreChunk: String(v?.coreChunk || ""),
+          youglishQuery: String(v?.youglishQuery || ""),
+          youtubeQuery: String(v?.youtubeQuery || ""),
+        });
         return {
           id: String(v?.id || `v${idx + 1}`),
           registerLabel: String(v?.registerLabel || `Option ${idx + 1}`),
@@ -922,7 +1010,7 @@ Return ONLY a raw JSON object (no markdown fences) with:
         memoryPrompt: String(
           parsed?.memoryPrompt || "When was a real moment you wished you had said this?"
         ),
-        coreChunk: globalChunk || variants[0]?.coreChunk || "",
+        coreChunk: variants[0]?.coreChunk || "",
         variants,
         modelUsed,
       });
@@ -1031,7 +1119,10 @@ Return ONLY a raw JSON object (no markdown fences) with:
       const rawPhrases = Array.isArray(parsed?.phrases) ? parsed.phrases : [];
       const phrases = rawPhrases.map((p: any) => {
         const nativeAlt = String(p?.nativeAlternative || "").trim();
-        const media = buildMediaUrls(String(p?.coreChunk || nativeAlt), nativeAlt);
+        const media = buildMediaUrls({
+          nativePhrase: nativeAlt,
+          coreChunk: String(p?.coreChunk || ""),
+        });
         return {
           originalBasic: String(p?.originalBasic || ""),
           nativeAlternative: nativeAlt,
@@ -1626,7 +1717,10 @@ Return ONLY a raw JSON object (no markdown fences):
       const upgrades = Array.isArray(parsed?.upgrades)
         ? parsed.upgrades.map((u: any) => {
             const upgraded = String(u?.upgraded || "").trim();
-            const media = buildMediaUrls(String(u?.coreChunk || upgraded), upgraded);
+            const media = buildMediaUrls({
+              nativePhrase: upgraded,
+              coreChunk: String(u?.coreChunk || ""),
+            });
             return {
               original: String(u?.original || ""),
               upgraded,
