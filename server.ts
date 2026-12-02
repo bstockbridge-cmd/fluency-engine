@@ -1,4 +1,5 @@
 import express from "express";
+import http from "http";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import Groq, { toFile } from "groq-sdk";
@@ -160,7 +161,7 @@ async function runChatCompletion(params: {
       const status = Number(err?.status || 0);
       const isRetryable = status === 429 || status === 404 || status === 503 || status === 502;
       if (!isRetryable) throw err;
-      console.warn(`Model ${candidate} returned ${status}, trying fallback...`);
+      console.log(`Model ${candidate} returned ${status}, trying fallback...`);
     }
   }
   throw lastError || new Error("All Groq text models failed");
@@ -640,6 +641,70 @@ function buildMergedWav(
 
 const GEMINI_TTS_CACHE_MAX = 80;
 const geminiTtsCache = new Map<string, { wav: Buffer; modelUsed: string }>();
+const GEMINI_COOLDOWN_MS = 65_000;
+const geminiModelCooldownUntil = new Map<string, number>();
+
+function orderGeminiModelsByCooldown(models: readonly string[]): string[] {
+  const now = Date.now();
+  const active: string[] = [];
+  const cooling: string[] = [];
+  for (const m of models) {
+    if ((geminiModelCooldownUntil.get(m) || 0) > now) {
+      cooling.push(m);
+    } else {
+      active.push(m);
+    }
+  }
+  return [...active, ...cooling];
+}
+
+function markGeminiModelCooldown(model: string, status: number, msg: string) {
+  if (status === 429 || /quota|exhausted|rate/i.test(msg)) {
+    geminiModelCooldownUntil.set(model, Date.now() + GEMINI_COOLDOWN_MS);
+  }
+}
+
+function cleanSpokenLine(text: string): string {
+  let cleaned = String(text || "")
+    .replace(/‿/g, " ")
+    .replace(/\s*\/\s*/g, ", ")
+    .replace(/\*\*/g, "")
+    .replace(/\[(PAUSE|BREATHE|EMPHASIS|SLOW DOWN|SMILE)\]/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (cleaned && !/[.!?]$/.test(cleaned)) {
+    cleaned += ".";
+  }
+  return cleaned;
+}
+
+function extractPcmFromGeminiResponse(response: any): { pcmChunks: Buffer[]; sampleRate: number } {
+  const parts = response.candidates?.[0]?.content?.parts || [];
+  const pcmChunks: Buffer[] = [];
+  let sampleRate = 24000;
+
+  for (const part of parts) {
+    if (part.inlineData?.data) {
+      const decoded = Buffer.from(part.inlineData.data, "base64");
+      if (
+        decoded.length >= 44 &&
+        decoded.toString("ascii", 0, 4) === "RIFF" &&
+        decoded.toString("ascii", 8, 12) === "WAVE"
+      ) {
+        const parsedWav = parseWavChunks(decoded);
+        sampleRate = parsedWav.sampleRate || sampleRate;
+        pcmChunks.push(parsedWav.dataChunk);
+      } else {
+        const rateMatch = String(part.inlineData.mimeType || "").match(/rate=(\d+)/i);
+        if (rateMatch) sampleRate = Number(rateMatch[1]) || 24000;
+        pcmChunks.push(decoded);
+      }
+    }
+  }
+
+  return { pcmChunks, sampleRate };
+}
 
 export function cleanPcm16LE(rawPcm: Buffer, sampleRate = 24000): Buffer {
   const alignedLen = rawPcm.length - (rawPcm.length % 2);
@@ -761,7 +826,8 @@ async function synthesizeWithGeminiTts(
   text: string,
   voice: string,
   audition = false,
-  _speedHint: "normal" | "slow" = "normal"
+  _speedHint: "normal" | "slow" = "normal",
+  preferFullModel = false
 ): Promise<{ wav: Buffer; cacheHit: boolean; modelUsed: string }> {
   const gemini = getGeminiClient();
   if (!gemini) {
@@ -769,22 +835,13 @@ async function synthesizeWithGeminiTts(
   }
 
   const geminiVoice = resolveGeminiVoice(voice);
-  let spokenScript = text
-    .replace(/‿/g, " ")
-    .replace(/\s*\/\s*/g, ", ")
-    .replace(/\*\*/g, "")
-    .replace(/\[(PAUSE|BREATHE|EMPHASIS|SLOW DOWN|SMILE)\]/gi, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  const spokenScript = cleanSpokenLine(text);
 
-  if (spokenScript && !/[.!?]$/.test(spokenScript)) {
-    spokenScript += ".";
-  }
-
-  const preferLite = audition || spokenScript.length <= 220;
-  const candidateModels = preferLite
-    ? ([GEMINI_TTS_MODELS[1], GEMINI_TTS_MODELS[0], GEMINI_TTS_MODELS[2]] as const)
-    : GEMINI_TTS_MODELS;
+  const preferLite = !preferFullModel && (audition || spokenScript.length <= 220);
+  const baseModels = preferLite
+    ? [GEMINI_TTS_MODELS[1], GEMINI_TTS_MODELS[0], GEMINI_TTS_MODELS[2]]
+    : [...GEMINI_TTS_MODELS];
+  const candidateModels = orderGeminiModelsByCooldown(baseModels);
 
   let lastError: any = null;
   for (const modelCandidate of candidateModels) {
@@ -817,29 +874,7 @@ async function synthesizeWithGeminiTts(
         },
       });
 
-      const parts = response.candidates?.[0]?.content?.parts || [];
-      const pcmChunks: Buffer[] = [];
-      let sampleRate = 24000;
-
-      for (const part of parts) {
-        if (part.inlineData?.data) {
-          const decoded = Buffer.from(part.inlineData.data, "base64");
-          if (
-            decoded.length >= 44 &&
-            decoded.toString("ascii", 0, 4) === "RIFF" &&
-            decoded.toString("ascii", 8, 12) === "WAVE"
-          ) {
-            const parsedWav = parseWavChunks(decoded);
-            sampleRate = parsedWav.sampleRate || sampleRate;
-            pcmChunks.push(parsedWav.dataChunk);
-          } else {
-            const rateMatch = String(part.inlineData.mimeType || "").match(/rate=(\d+)/i);
-            if (rateMatch) sampleRate = Number(rateMatch[1]) || 24000;
-            pcmChunks.push(decoded);
-          }
-        }
-      }
-
+      const { pcmChunks, sampleRate } = extractPcmFromGeminiResponse(response);
       if (pcmChunks.length === 0) {
         throw new Error(`Gemini TTS (${modelCandidate}) returned no audio payload.`);
       }
@@ -855,6 +890,7 @@ async function synthesizeWithGeminiTts(
       lastError = err;
       const status = Number(err?.status || 0);
       const msg = String(err?.message || "");
+      markGeminiModelCooldown(modelCandidate, status, msg);
       const isRetryable =
         status === 400 ||
         status === 404 ||
@@ -862,11 +898,112 @@ async function synthesizeWithGeminiTts(
         status === 503 ||
         /not found|quota|exhausted|unavailable|unsupported/i.test(msg);
       if (!isRetryable) throw err;
-      console.warn(`Gemini TTS model ${modelCandidate} failed (${status || msg}), trying next fallback...`);
+      console.log(`Gemini TTS model ${modelCandidate} skipped (${status || msg}), trying next fallback...`);
     }
   }
 
   throw lastError || new Error("All Gemini TTS models failed.");
+}
+
+async function synthesizeMultiSpeakerGeminiDialogue(
+  turns: Array<{ speaker: "A" | "B"; text: string }>,
+  voiceA: string,
+  voiceB: string
+): Promise<{ wav: Buffer; cacheHit: boolean; modelUsed: string }> {
+  const gemini = getGeminiClient();
+  if (!gemini) {
+    throw new Error("GEMINI_API_KEY is not configured for Gemini TTS.");
+  }
+
+  const gVoiceA = resolveGeminiVoice(voiceA);
+  const gVoiceB = resolveGeminiVoice(voiceB);
+  const transcript = turns
+    .map((t) => `${t.speaker === "A" ? "SpeakerA" : "SpeakerB"}: ${cleanSpokenLine(t.text)}`)
+    .filter(Boolean)
+    .join("\n");
+
+  const candidateModels = orderGeminiModelsByCooldown([
+    GEMINI_TTS_MODELS[0],
+    GEMINI_TTS_MODELS[2],
+  ]);
+
+  let lastError: any = null;
+  for (const modelCandidate of candidateModels) {
+    const cacheKey = `multi::${modelCandidate}::${gVoiceA}::${gVoiceB}::${transcript}`;
+    const cached = geminiTtsCache.get(cacheKey);
+    if (cached) {
+      geminiTtsCache.delete(cacheKey);
+      geminiTtsCache.set(cacheKey, cached);
+      return { wav: cached.wav, cacheHit: true, modelUsed: cached.modelUsed };
+    }
+
+    try {
+      const response = await gemini.models.generateContent({
+        model: modelCandidate,
+        contents: [
+          {
+            role: "user",
+            parts: [{ text: transcript }],
+          },
+        ],
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            multiSpeakerVoiceConfig: {
+              speakerVoiceConfigs: [
+                {
+                  speaker: "SpeakerA",
+                  voiceConfig: {
+                    prebuiltVoiceConfig: {
+                      voiceName: gVoiceA,
+                    },
+                  },
+                },
+                {
+                  speaker: "SpeakerB",
+                  voiceConfig: {
+                    prebuiltVoiceConfig: {
+                      voiceName: gVoiceB,
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      });
+
+      const { pcmChunks, sampleRate } = extractPcmFromGeminiResponse(response);
+      if (pcmChunks.length === 0) {
+        throw new Error(`Gemini multi-speaker TTS (${modelCandidate}) returned no audio payload.`);
+      }
+
+      const wav = pcmToWavBuffer(Buffer.concat(pcmChunks), sampleRate);
+      geminiTtsCache.set(cacheKey, { wav, modelUsed: modelCandidate });
+      if (geminiTtsCache.size > GEMINI_TTS_CACHE_MAX) {
+        const firstKey = geminiTtsCache.keys().next().value;
+        if (firstKey !== undefined) geminiTtsCache.delete(firstKey);
+      }
+      return { wav, cacheHit: false, modelUsed: modelCandidate };
+    } catch (err: any) {
+      lastError = err;
+      const status = Number(err?.status || 0);
+      const msg = String(err?.message || "");
+      markGeminiModelCooldown(modelCandidate, status, msg);
+      const isRetryable =
+        status === 400 ||
+        status === 404 ||
+        status === 429 ||
+        status === 503 ||
+        /not found|quota|exhausted|unavailable|unsupported/i.test(msg);
+      if (!isRetryable) throw err;
+      console.log(
+        `Gemini multi-speaker TTS (${modelCandidate}) skipped (${status || msg}), trying next fallback...`
+      );
+    }
+  }
+
+  throw lastError || new Error("All Gemini multi-speaker TTS models failed.");
 }
 
 async function startServer() {
@@ -1265,7 +1402,7 @@ Return ONLY a raw JSON object (no markdown fences) with:
           (liveRemainingRequests !== null && liveRemainingRequests <= 0));
 
       if (safeProvider === "auto" && groqCoolingDown && isGeminiConfigured()) {
-        console.warn("Groq Orpheus cooling down; routing straight to Gemini 3.8 TTS.");
+        console.log("Groq Orpheus cooling down; routing straight to Gemini 3.8 TTS.");
         return await sendGeminiAudio();
       }
 
@@ -1297,7 +1434,7 @@ Return ONLY a raw JSON object (no markdown fences) with:
           return res.send(merged);
         } catch (groqErr: any) {
           if (safeProvider === "auto" && isGeminiConfigured()) {
-            console.warn("Groq Orpheus unavailable; falling back to Gemini TTS:", groqErr?.message);
+            console.log("Groq Orpheus unavailable; falling back to Gemini TTS:", groqErr?.message);
             return await sendGeminiAudio();
           }
           throw groqErr;
@@ -1359,13 +1496,38 @@ Return ONLY a raw JSON object (no markdown fences) with:
         const gVoiceA = resolveGeminiVoice(voiceA);
         const gVoiceB = resolveGeminiVoice(voiceB);
 
+        try {
+          const singleCall = await synthesizeMultiSpeakerGeminiDialogue(
+            cappedTurns,
+            gVoiceA,
+            gVoiceB
+          );
+          res.setHeader(
+            "Access-Control-Expose-Headers",
+            "X-TTS-Provider, X-TTS-Voice, X-TTS-Chunks, X-TTS-Cache-Hits, X-TTS-Turns"
+          );
+          res.setHeader("Content-Type", "audio/wav");
+          res.setHeader("Content-Length", String(singleCall.wav.length));
+          res.setHeader("X-TTS-Provider", singleCall.modelUsed);
+          res.setHeader("X-TTS-Voice", `${gVoiceA} + ${gVoiceB}`);
+          res.setHeader("X-TTS-Chunks", "1");
+          res.setHeader("X-TTS-Cache-Hits", singleCall.cacheHit ? "1" : "0");
+          res.setHeader("X-TTS-Turns", String(cappedTurns.length));
+          return res.send(singleCall.wav);
+        } catch (multiErr: any) {
+          console.log(
+            "Multi-speaker Gemini dialogue unavailable, falling back to per-turn synthesis:",
+            multiErr?.message
+          );
+        }
+
         const wavParts: Array<{ buf: Buffer; pauseAfterMs: number }> = [];
         let cacheHits = 0;
         let modelUsed = GEMINI_TTS_MODELS[0] as string;
 
         for (const turn of cappedTurns) {
           const speakerVoice = turn.speaker === "A" ? gVoiceA : gVoiceB;
-          const result = await synthesizeWithGeminiTts(turn.text, speakerVoice, false, "normal");
+          const result = await synthesizeWithGeminiTts(turn.text, speakerVoice, false, "normal", true);
           if (result.cacheHit) cacheHits++;
           modelUsed = result.modelUsed;
           wavParts.push({ buf: result.wav, pauseAfterMs: 260 });
@@ -1962,10 +2124,16 @@ Return ONLY raw JSON:
     res.status(404).json({ error: "API endpoint not found." });
   });
 
+  const httpServer = http.createServer(app);
+  const disableHmr = process.env.DISABLE_HMR === "true" || Boolean(process.env.K_SERVICE);
+
   // Vite middleware for development or static dist/ in production
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: disableHmr ? false : { server: httpServer },
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -1977,7 +2145,7 @@ Return ONLY raw JSON:
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
 }
