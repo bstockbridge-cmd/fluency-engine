@@ -71,6 +71,34 @@ export const RoleplayTab: React.FC<RoleplayTabProps> = ({
   const [turnEval, setTurnEval] = useState<RoleplayEvaluation | null>(null);
   const [playingTurnA, setPlayingTurnA] = useState(false);
   const turnAudioRef = useRef<HTMLAudioElement | null>(null);
+  const turnAudioUrlRef = useRef<string | null>(null);
+  const turnAudioReqIdRef = useRef(0);
+
+  const stopTurnAudio = () => {
+    turnAudioReqIdRef.current += 1;
+    if (turnAudioRef.current) {
+      turnAudioRef.current.pause();
+      turnAudioRef.current.onended = null;
+      turnAudioRef.current.onerror = null;
+      turnAudioRef.current = null;
+    }
+    if (turnAudioUrlRef.current) {
+      URL.revokeObjectURL(turnAudioUrlRef.current);
+      turnAudioUrlRef.current = null;
+    }
+    setPlayingTurnA(false);
+  };
+
+  const stopAllSceneAudio = () => {
+    if (fullAudioRef.current) {
+      fullAudioRef.current.pause();
+    }
+    setIsPlayingFull(false);
+    stopTurnAudio();
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  };
 
   // Pre-select up to 4 phrases by default when phrases exist and none selected
   useEffect(() => {
@@ -94,7 +122,7 @@ export const RoleplayTab: React.FC<RoleplayTabProps> = ({
   useEffect(() => {
     return () => {
       if (fullAudioRef.current) fullAudioRef.current.pause();
-      if (turnAudioRef.current) turnAudioRef.current.pause();
+      stopTurnAudio();
       if (dialogueAudio?.blobUrl) URL.revokeObjectURL(dialogueAudio.blobUrl);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -220,10 +248,11 @@ export const RoleplayTab: React.FC<RoleplayTabProps> = ({
 
   const handlePlayPartnerA = async () => {
     if (!currentPair?.lineA) return;
-    if (turnAudioRef.current) {
-      turnAudioRef.current.pause();
-      turnAudioRef.current = null;
-    }
+    const wasPlaying = playingTurnA;
+    stopTurnAudio();
+    if (wasPlaying) return;
+
+    const reqId = ++turnAudioReqIdRef.current;
     setPlayingTurnA(true);
     try {
       const res = await synthesizeTts({
@@ -232,19 +261,23 @@ export const RoleplayTab: React.FC<RoleplayTabProps> = ({
         provider: settings.ttsProvider,
         audition: currentPair.lineA.length <= 220,
       });
+      if (reqId !== turnAudioReqIdRef.current) {
+        URL.revokeObjectURL(res.blobUrl);
+        return;
+      }
+      turnAudioUrlRef.current = res.blobUrl;
       const audio = new Audio(res.blobUrl);
       turnAudioRef.current = audio;
       audio.onended = () => {
-        setPlayingTurnA(false);
-        URL.revokeObjectURL(res.blobUrl);
+        stopTurnAudio();
       };
       audio.onerror = () => {
-        setPlayingTurnA(false);
-        URL.revokeObjectURL(res.blobUrl);
+        stopTurnAudio();
       };
       await audio.play();
     } catch {
-      setPlayingTurnA(false);
+      if (reqId !== turnAudioReqIdRef.current) return;
+      stopTurnAudio();
       if ("speechSynthesis" in window) {
         window.speechSynthesis.cancel();
         const u = new SpeechSynthesisUtterance(currentPair.lineA);
@@ -397,7 +430,10 @@ export const RoleplayTab: React.FC<RoleplayTabProps> = ({
             <div className="flex bg-neutral-950 p-1 rounded-xl border border-neutral-800 shrink-0">
               <button
                 type="button"
-                onClick={() => setMode("listen")}
+                onClick={() => {
+                  stopAllSceneAudio();
+                  setMode("listen");
+                }}
                 className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
                   mode === "listen" ? "bg-yellow-400 text-neutral-950" : "text-neutral-400 hover:text-neutral-200"
                 }`}
@@ -406,7 +442,10 @@ export const RoleplayTab: React.FC<RoleplayTabProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setMode("interactive")}
+                onClick={() => {
+                  stopAllSceneAudio();
+                  setMode("interactive");
+                }}
                 className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
                   mode === "interactive" ? "bg-yellow-400 text-neutral-950" : "text-neutral-400 hover:text-neutral-200"
                 }`}
@@ -656,6 +695,7 @@ export const RoleplayTab: React.FC<RoleplayTabProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      stopTurnAudio();
                       setTurnIndex((prev) => Math.max(0, prev - 1));
                       setTurnEval(null);
                       setLearnerReply("");
@@ -668,6 +708,7 @@ export const RoleplayTab: React.FC<RoleplayTabProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      stopTurnAudio();
                       setTurnIndex((prev) => (prev + 1) % roleplayPairs.length);
                       setTurnEval(null);
                       setLearnerReply("");

@@ -102,13 +102,30 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
   }>({ original: "", target: "", anchor: "", formality: "Professional", directness: "Neutral" });
   const [playingCardId, setPlayingCardId] = useState<string | null>(null);
   const cardAudioRef = useRef<HTMLAudioElement | null>(null);
+  const cardAudioUrlRef = useRef<string | null>(null);
+  const cardAudioReqIdRef = useRef(0);
+
+  const stopCardAudio = () => {
+    cardAudioReqIdRef.current += 1;
+    if (cardAudioRef.current) {
+      cardAudioRef.current.pause();
+      cardAudioRef.current.onended = null;
+      cardAudioRef.current.onerror = null;
+      cardAudioRef.current = null;
+    }
+    if (cardAudioUrlRef.current) {
+      URL.revokeObjectURL(cardAudioUrlRef.current);
+      cardAudioUrlRef.current = null;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setPlayingCardId(null);
+  };
 
   useEffect(() => {
     return () => {
-      if (cardAudioRef.current) {
-        cardAudioRef.current.pause();
-        cardAudioRef.current = null;
-      }
+      stopCardAudio();
     };
   }, []);
 
@@ -251,15 +268,11 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
   };
 
   const handleQuickHearCard = async (phrase: PhraseEntry) => {
-    if (cardAudioRef.current) {
-      cardAudioRef.current.pause();
-      cardAudioRef.current = null;
-    }
-    if (playingCardId === phrase.id) {
-      setPlayingCardId(null);
-      return;
-    }
+    const wasSame = playingCardId === phrase.id;
+    stopCardAudio();
+    if (wasSame) return;
 
+    const reqId = ++cardAudioReqIdRef.current;
     setPlayingCardId(phrase.id);
     try {
       const res = await synthesizeTts({
@@ -268,19 +281,23 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
         provider: settings.ttsProvider,
         audition: phrase.target.length <= 220,
       });
+      if (reqId !== cardAudioReqIdRef.current) {
+        URL.revokeObjectURL(res.blobUrl);
+        return;
+      }
+      cardAudioUrlRef.current = res.blobUrl;
       const audio = new Audio(res.blobUrl);
       cardAudioRef.current = audio;
       audio.onended = () => {
-        setPlayingCardId(null);
-        URL.revokeObjectURL(res.blobUrl);
+        stopCardAudio();
       };
       audio.onerror = () => {
-        setPlayingCardId(null);
-        URL.revokeObjectURL(res.blobUrl);
+        stopCardAudio();
       };
       await audio.play();
     } catch {
-      setPlayingCardId(null);
+      if (reqId !== cardAudioReqIdRef.current) return;
+      stopCardAudio();
       if ("speechSynthesis" in window) {
         window.speechSynthesis.cancel();
         const u = new SpeechSynthesisUtterance(phrase.target);

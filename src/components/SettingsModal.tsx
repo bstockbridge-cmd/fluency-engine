@@ -86,12 +86,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </label>
             <select
               value={settings.ttsProvider}
-              onChange={(e) =>
-                onUpdateSettings({ ...settings, ttsProvider: e.target.value as TtsProvider })
-              }
+              onChange={(e) => {
+                const nextProvider = e.target.value as TtsProvider;
+                if (nextProvider === "groq") {
+                  const validA = ORPHEUS_VOICE_OPTIONS.some((v) => v.id === settings.dialogueVoiceA)
+                    ? settings.dialogueVoiceA
+                    : "troy";
+                  const validB = ORPHEUS_VOICE_OPTIONS.some((v) => v.id === settings.dialogueVoiceB)
+                    ? settings.dialogueVoiceB
+                    : validA === "diana"
+                      ? "autumn"
+                      : "diana";
+                  onUpdateSettings({
+                    ...settings,
+                    ttsProvider: nextProvider,
+                    dialogueVoiceA: validA,
+                    dialogueVoiceB: validB,
+                  });
+                } else {
+                  const validA = GEMINI_VOICE_OPTIONS.some((v) => v.id === settings.dialogueVoiceA)
+                    ? settings.dialogueVoiceA
+                    : "Charon";
+                  const validB = GEMINI_VOICE_OPTIONS.some((v) => v.id === settings.dialogueVoiceB)
+                    ? settings.dialogueVoiceB
+                    : validA === "Aoede"
+                      ? "Kore"
+                      : "Aoede";
+                  onUpdateSettings({
+                    ...settings,
+                    ttsProvider: nextProvider,
+                    dialogueVoiceA: validA,
+                    dialogueVoiceB: validB,
+                  });
+                }
+              }}
               className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-3.5 py-2.5 text-sm text-neutral-100 focus:outline-none focus:border-yellow-400"
             >
-              <option value="auto">Auto Hybrid (Fast Orpheus + Gemini 3.8 Long/Slow)</option>
+              <option value="auto">Auto Hybrid (Fast Orpheus + Gemini 3.8 Long/Fallback)</option>
               <option value="gemini">Gemini 3.8 Flash TTS Only (Single-call studio prosody)</option>
               <option value="groq">Groq Orpheus Only (Fast short lines)</option>
             </select>

@@ -64,24 +64,28 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
   showShadow = true,
 }) => {
   const [loadingMode, setLoadingMode] = useState<"normal" | "slow" | null>(null);
-  const [isPlayingNative, setIsPlayingNative] = useState(false);
-  const [isComparing, setIsComparing] = useState(false);
+  const [playingMode, setPlayingMode] = useState<"normal" | "slow" | "compare" | null>(null);
   const [shadowTranscript, setShadowTranscript] = useState<string | null>(null);
   const [audioCache, setAudioCache] = useState<Partial<Record<"normal" | "slow", TtsAudioResult>>>({});
   const [lastMeta, setLastMeta] = useState<{ provider: string; voice: string } | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const compareAbortRef = useRef(false);
   const cacheRef = useRef(audioCache);
   cacheRef.current = audioCache;
 
   const stopAudio = () => {
+    compareAbortRef.current = true;
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.onended = null;
+      audioRef.current.onerror = null;
       audioRef.current = null;
     }
-    setIsPlayingNative(false);
-    setIsComparing(false);
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setPlayingMode(null);
   };
 
   useEffect(() => {
@@ -113,9 +117,14 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
     },
   });
 
-  const playUrl = (url: string, rate = 1): Promise<void> => {
+  const playUrl = (url: string, rate = 1, activeMode: "normal" | "slow" | "compare" = "normal"): Promise<void> => {
     return new Promise((resolve) => {
-      stopAudio();
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.onended = null;
+        audioRef.current.onerror = null;
+        audioRef.current = null;
+      }
       const audio = new Audio(url);
       audio.playbackRate = rate;
       if ("preservesPitch" in audio) {
@@ -125,17 +134,17 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
         (audio as any).webkitPreservesPitch = true;
       }
       audioRef.current = audio;
-      setIsPlayingNative(true);
+      setPlayingMode(activeMode);
       audio.onended = () => {
-        setIsPlayingNative(false);
+        if (activeMode !== "compare") setPlayingMode(null);
         resolve();
       };
       audio.onerror = () => {
-        setIsPlayingNative(false);
+        if (activeMode !== "compare") setPlayingMode(null);
         resolve();
       };
       audio.play().catch(() => {
-        setIsPlayingNative(false);
+        if (activeMode !== "compare") setPlayingMode(null);
         resolve();
       });
     });
@@ -155,16 +164,17 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
 
   const handlePlayNeural = async (mode: "normal" | "slow") => {
     if (!plainText.trim()) return;
-    if (isPlayingNative) {
+    if (playingMode === mode) {
       stopAudio();
       return;
     }
+    stopAudio();
 
     const playbackRate = mode === "slow" ? 0.8 : 1;
     const existing = audioCache.normal || audioCache.slow;
     if (existing) {
       setLastMeta({ provider: existing.provider, voice: existing.voice });
-      await playUrl(existing.blobUrl, playbackRate);
+      await playUrl(existing.blobUrl, playbackRate, mode);
       return;
     }
 
@@ -180,7 +190,7 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
       });
       setAudioCache((prev) => ({ ...prev, normal: res }));
       setLastMeta({ provider: res.provider, voice: res.voice });
-      await playUrl(res.blobUrl, playbackRate);
+      await playUrl(res.blobUrl, playbackRate, mode);
     } catch (err: any) {
       onNotify(`${err?.message || "Neural voice unavailable"} — using browser voice fallback.`, "info");
       speakBrowserFallback(plainText, mode === "slow" ? 0.8 : 1);
@@ -191,12 +201,14 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
 
   const handleCompare = async () => {
     if (!recorder.recordedAudioUrl) return;
-    if (isComparing) {
+    if (playingMode === "compare") {
       stopAudio();
       return;
     }
+    stopAudio();
+    compareAbortRef.current = false;
+    setPlayingMode("compare");
 
-    setIsComparing(true);
     try {
       let nativeUrl = audioCache.normal?.blobUrl;
       if (!nativeUrl) {
@@ -208,24 +220,30 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
           audition: plainText.length <= 220,
           speedHint: "normal",
         });
+        if (compareAbortRef.current) {
+          URL.revokeObjectURL(res.blobUrl);
+          return;
+        }
         setAudioCache((prev) => ({ ...prev, normal: res }));
         setLastMeta({ provider: res.provider, voice: res.voice });
         nativeUrl = res.blobUrl;
       }
 
-      if (nativeUrl) {
-        await playUrl(nativeUrl, 1);
+      if (nativeUrl && !compareAbortRef.current) {
+        await playUrl(nativeUrl, 1, "compare");
       }
+      if (compareAbortRef.current) return;
       await new Promise((r) => setTimeout(r, 350));
+      if (compareAbortRef.current) return;
       if (recorder.recordedAudioUrl) {
-        await playUrl(recorder.recordedAudioUrl, 1);
+        await playUrl(recorder.recordedAudioUrl, 1, "compare");
       }
     } catch {
-      if (recorder.recordedAudioUrl) {
-        await playUrl(recorder.recordedAudioUrl, 1);
+      if (!compareAbortRef.current && recorder.recordedAudioUrl) {
+        await playUrl(recorder.recordedAudioUrl, 1, "compare");
       }
     } finally {
-      setIsComparing(false);
+      setPlayingMode(null);
     }
   };
 
@@ -237,7 +255,12 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
         </span>
         {lastMeta && (
           <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-neutral-900 border border-neutral-800 text-neutral-400">
-            {lastMeta.provider.includes("gemini") ? "Gemini 3.8 TTS" : "Groq Orpheus"} · {lastMeta.voice}
+            {lastMeta.provider.includes("gemini-2.5")
+              ? "Gemini 2.5 TTS"
+              : lastMeta.provider.includes("gemini")
+                ? "Gemini 3.8 TTS"
+                : "Groq Orpheus"}{" "}
+            · {lastMeta.voice}
           </span>
         )}
       </div>
@@ -255,12 +278,12 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
         >
           {loadingMode === "normal" ? (
             <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          ) : isPlayingNative ? (
+          ) : playingMode === "normal" ? (
             <Square className="w-3.5 h-3.5" />
           ) : (
             <Volume2 className="w-3.5 h-3.5" />
           )}
-          {isPlayingNative ? "Stop" : "Listen"}
+          {playingMode === "normal" ? "Stop" : "Listen"}
         </button>
 
         <button
@@ -272,10 +295,12 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
         >
           {loadingMode === "slow" ? (
             <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : playingMode === "slow" ? (
+            <Square className="w-3 h-3 text-yellow-400" />
           ) : (
             <Play className="w-3 h-3 text-yellow-400" />
           )}
-          0.8x Slow
+          {playingMode === "slow" ? "Stop" : "0.8x Slow"}
         </button>
 
         {showShadow && (
@@ -308,8 +333,8 @@ export const ProsodyVisualizer: React.FC<ProsodyVisualizerProps> = ({
             onClick={handleCompare}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-semibold transition-colors"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isComparing ? "animate-spin" : ""}`} />
-            {isComparing ? "Comparing..." : "Compare: Native → You"}
+            <RefreshCw className={`w-3.5 h-3.5 ${playingMode === "compare" ? "animate-spin" : ""}`} />
+            {playingMode === "compare" ? "Stop Compare" : "Compare: Native → You"}
           </button>
         )}
       </div>

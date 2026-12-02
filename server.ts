@@ -496,7 +496,10 @@ function parseWavChunks(buf: Buffer): {
   return { fmtChunk, dataChunk, sampleRate, numChannels, bitsPerSample };
 }
 
-function buildMergedWav(parts: Array<{ buf: Buffer; pauseAfterMs: number }>): Buffer {
+function buildMergedWav(
+  parts: Array<{ buf: Buffer; pauseAfterMs: number }>,
+  options: { cleanEachPart?: boolean } = {}
+): Buffer {
   if (parts.length === 0) return Buffer.alloc(0);
 
   const parsed = parts.map((p) => ({
@@ -510,22 +513,31 @@ function buildMergedWav(parts: Array<{ buf: Buffer; pauseAfterMs: number }>): Bu
 
   const pcmBuffers: Buffer[] = [];
   for (let i = 0; i < parsed.length; i++) {
-    pcmBuffers.push(parsed[i].dataChunk);
+    const chunkPcm =
+      options.cleanEachPart && bitsPerSample === 16 && numChannels === 1
+        ? cleanPcm16LE(parsed[i].dataChunk, sampleRate)
+        : parsed[i].dataChunk;
+    pcmBuffers.push(chunkPcm);
     if (i < parsed.length - 1 && parsed[i].pauseAfterMs > 0) {
       const frames = Math.round((sampleRate * parsed[i].pauseAfterMs) / 1000);
       pcmBuffers.push(Buffer.alloc(frames * blockAlign));
     }
   }
 
-  const rawMergedPcm = Buffer.concat(pcmBuffers);
-  let finalPcm: Buffer;
+  const finalPcm = Buffer.concat(pcmBuffers);
+  // Apply gentle 20ms fade-out + 60ms silence tail without gap-trimming across inter-turn pauses
   if (bitsPerSample === 16 && numChannels === 1) {
-    finalPcm = cleanPcm16LE(rawMergedPcm, sampleRate);
-  } else {
-    const silenceTail = Buffer.alloc(Math.round(sampleRate * 0.06) * blockAlign);
-    finalPcm = Buffer.concat([rawMergedPcm, silenceTail]);
+    const totalSamples = Math.floor(finalPcm.length / 2);
+    const fadeSamples = Math.min(Math.floor(totalSamples / 2), Math.round(sampleRate * 0.02));
+    for (let i = 0; i < fadeSamples; i++) {
+      const idx = (totalSamples - fadeSamples + i) * 2;
+      const g = 1 - (i + 1) / fadeSamples;
+      finalPcm.writeInt16LE(Math.round(finalPcm.readInt16LE(idx) * g), idx);
+    }
   }
-  const finalPcmLength = finalPcm.length;
+  const silenceTail = Buffer.alloc(Math.round(sampleRate * 0.06) * blockAlign);
+  const paddedPcm = Buffer.concat([finalPcm, silenceTail]);
+  const finalPcmLength = paddedPcm.length;
 
   const header = Buffer.alloc(20 + fmtChunk.length);
   header.write("RIFF", 0, "ascii");
@@ -539,7 +551,7 @@ function buildMergedWav(parts: Array<{ buf: Buffer; pauseAfterMs: number }>): Bu
   dataHeader.write("data", 0, "ascii");
   dataHeader.writeUInt32LE(finalPcmLength, 4);
 
-  return Buffer.concat([header, dataHeader, finalPcm]);
+  return Buffer.concat([header, dataHeader, paddedPcm]);
 }
 
 // ---------- Gemini 3.8 Flash TTS Engine ----------
@@ -597,8 +609,8 @@ export function cleanPcm16LE(rawPcm: Buffer, sampleRate = 24000): Buffer {
         const maxTailRms = Math.max(...tailFrames.map((f) => f.rms));
         const maxTailZcr = Math.max(...tailFrames.map((f) => f.zcr));
         const isNoiseBurst =
-          (maxTailRms > 0.04 && maxTailZcr > 0.22) ||
-          (tailDurationMs <= 180 && maxTailRms > 0.06);
+          (maxTailRms > 0.04 && maxTailZcr > 0.24) ||
+          (tailDurationMs <= 180 && maxTailRms > 0.35 && maxTailZcr > 0.16);
         if (isNoiseBurst) {
           trimSample = Math.max(minKeepSamples, gapStart);
           break;
@@ -1183,7 +1195,7 @@ Return ONLY a raw JSON object (no markdown fences) with:
             wavParts.push({ buf, pauseAfterMs: seg.pauseAfterMs });
           }
 
-          const merged = buildMergedWav(wavParts);
+          const merged = buildMergedWav(wavParts, { cleanEachPart: true });
           res.setHeader("Access-Control-Expose-Headers", "X-TTS-Provider, X-TTS-Voice, X-TTS-Chunks, X-TTS-Cache-Hits");
           res.setHeader("Content-Type", "audio/wav");
           res.setHeader("Content-Length", String(merged.length));
@@ -1268,7 +1280,7 @@ Return ONLY a raw JSON object (no markdown fences) with:
           wavParts.push({ buf: result.wav, pauseAfterMs: 260 });
         }
 
-        const merged = buildMergedWav(wavParts);
+        const merged = buildMergedWav(wavParts, { cleanEachPart: false });
         res.setHeader(
           "Access-Control-Expose-Headers",
           "X-TTS-Provider, X-TTS-Voice, X-TTS-Chunks, X-TTS-Cache-Hits, X-TTS-Turns"
@@ -1311,7 +1323,7 @@ Return ONLY a raw JSON object (no markdown fences) with:
         }
       }
 
-      const merged = buildMergedWav(wavParts);
+      const merged = buildMergedWav(wavParts, { cleanEachPart: true });
       res.setHeader(
         "Access-Control-Expose-Headers",
         "X-TTS-Provider, X-TTS-Voice, X-TTS-Chunks, X-TTS-Cache-Hits, X-TTS-Turns"
