@@ -101,7 +101,7 @@ export const RoleplayTab: React.FC<RoleplayTabProps> = ({
   }, []);
 
   const roleplayPairs = useMemo(() => {
-    if (!dialogue) return [];
+    if (!dialogue || !Array.isArray(dialogue.turns)) return [];
     const pairs: Array<{
       lineA: string;
       expectedB: string;

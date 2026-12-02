@@ -95,9 +95,15 @@ export const SpeechLabTab: React.FC<SpeechLabTabProps> = ({
         })),
         model: settings.preferredModel,
       });
-      setAnalysis(res);
-      if (res.deployedTargetIds.length > 0) {
-        onDeployPhrases(res.deployedTargetIds);
+      const deployedIds = Array.isArray(res?.deployedTargetIds) ? res.deployedTargetIds : [];
+      setAnalysis({
+        ...res,
+        deployedTargetIds: deployedIds,
+        crutchWords: Array.isArray(res?.crutchWords) ? res.crutchWords : [],
+        upgrades: Array.isArray(res?.upgrades) ? res.upgrades : [],
+      });
+      if (deployedIds.length > 0) {
+        onDeployPhrases(deployedIds);
       }
     } catch (err: any) {
       onNotify(err?.message || "Could not analyze speech.", "error");

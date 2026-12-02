@@ -112,7 +112,8 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
     };
   }, []);
 
-  const selectedVariant = spectrum?.variants[selectedVariantIdx] || spectrum?.variants[0] || null;
+  const spectrumVariants = Array.isArray(spectrum?.variants) ? spectrum.variants : [];
+  const selectedVariant = spectrumVariants[selectedVariantIdx] || spectrumVariants[0] || null;
 
   const runUpgrade = async (inputPhrase?: string, useCustomDials = showDials) => {
     const query = (inputPhrase ?? original).trim();
@@ -121,7 +122,7 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
 
     const cacheKey = `${query}::${useCustomDials ? `${formality}-${directness}-${intent}` : `auto-${intent}`}`;
     const cached = spectrumCacheRef.current[cacheKey];
-    if (cached) {
+    if (cached && Array.isArray(cached.variants) && cached.variants.length > 0) {
       setSpectrum(cached);
       const defaultIdx = useCustomDials ? 0 : Math.min(1, cached.variants.length - 1);
       setSelectedVariantIdx(defaultIdx);
@@ -139,6 +140,9 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
         focusCustom: useCustomDials,
         model: settings.preferredModel,
       });
+      if (!Array.isArray(res?.variants) || res.variants.length === 0) {
+        throw new Error("AI returned an incomplete spectrum. Please try again.");
+      }
       spectrumCacheRef.current[cacheKey] = res;
       setSpectrum(res);
       const defaultIdx = useCustomDials ? 0 : Math.min(1, res.variants.length - 1);
@@ -153,7 +157,7 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
 
   const handleSelectVariant = (idx: number) => {
     setSelectedVariantIdx(idx);
-    const v = spectrum?.variants[idx];
+    const v = spectrumVariants[idx];
     if (v) setEditedTarget(v.nativeAlternative);
   };
 
@@ -517,7 +521,7 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
 
                 {/* 3 Register Switcher Tabs */}
                 <div className="grid grid-cols-3 gap-1.5">
-                  {spectrum.variants.map((v, idx) => {
+                  {spectrumVariants.map((v, idx) => {
                     const active = idx === selectedVariantIdx;
                     return (
                       <button
@@ -577,12 +581,12 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
                     </p>
                   )}
 
-                  {selectedVariant.contextExamples.length > 0 && (
+                  {(selectedVariant.contextExamples?.length ?? 0) > 0 && (
                     <div className="space-y-1.5 pt-1">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-500">
                         Heard Across Contexts
                       </span>
-                      {selectedVariant.contextExamples.map((ex, i) => (
+                      {(selectedVariant.contextExamples || []).map((ex, i) => (
                         <div key={i} className="text-xs bg-neutral-900/50 border border-neutral-800/60 rounded-lg px-2.5 py-1.5 text-neutral-300">
                           <span className="text-yellow-400/90 font-semibold mr-1.5">{ex.setting}:</span>
                           &ldquo;{ex.line}&rdquo;
@@ -692,7 +696,7 @@ export const PhraseLabTab: React.FC<PhraseLabTabProps> = ({
                 <div className="text-xs text-neutral-400 bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2">
                   {wildResult.sourceSummary}
                 </div>
-                {wildResult.phrases.map((item, idx) => {
+                {(wildResult.phrases || []).map((item, idx) => {
                   const isSaved = savedWildIndexes.has(idx);
                   return (
                     <div key={idx} className="bg-neutral-950 border border-neutral-800 rounded-2xl p-4 space-y-2.5">

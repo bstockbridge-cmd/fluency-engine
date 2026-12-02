@@ -15,10 +15,26 @@ import {
 } from "../types/fluency";
 
 async function parseJsonResponse<T>(response: Response, fallbackMsg: string): Promise<T> {
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data?.error || fallbackMsg);
+  const rawText = await response.text();
+  let data: any = null;
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = null;
+    }
   }
+
+  if (!response.ok) {
+    throw new Error(data?.error || `${fallbackMsg} (HTTP ${response.status})`);
+  }
+
+  if (!data || typeof data !== "object") {
+    throw new Error(
+      "The backend API did not return JSON (the server may still be restarting). Refresh the preview and try again."
+    );
+  }
+
   return data as T;
 }
 
@@ -40,7 +56,11 @@ export async function suggestSpectrum(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  return parseJsonResponse<SpectrumResponse>(res, "Failed to generate register spectrum");
+  const data = await parseJsonResponse<SpectrumResponse>(res, "Failed to generate register spectrum");
+  if (!Array.isArray(data?.variants) || data.variants.length === 0) {
+    throw new Error("AI returned an incomplete spectrum. Please try again.");
+  }
+  return data;
 }
 
 export async function extractWildPhrases(payload: {
@@ -53,7 +73,11 @@ export async function extractWildPhrases(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  return parseJsonResponse<WildExtractResponse>(res, "Failed to extract native phrases");
+  const data = await parseJsonResponse<WildExtractResponse>(res, "Failed to extract native phrases");
+  if (!Array.isArray(data?.phrases)) {
+    throw new Error("Could not extract phrase list from AI response. Please try again.");
+  }
+  return data;
 }
 
 export async function transcribeAudioBlob(blob: Blob): Promise<{ text: string; modelUsed: string }> {
@@ -146,7 +170,11 @@ export async function fetchGymChallenge(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  return parseJsonResponse<GymChallenge>(res, "Failed to generate active recall drill");
+  const data = await parseJsonResponse<GymChallenge>(res, "Failed to generate active recall drill");
+  if (data?.mode === "pragmatic-fit" && (!Array.isArray(data.options) || data.options.length === 0)) {
+    throw new Error("Incomplete drill returned. Please retry.");
+  }
+  return data;
 }
 
 export async function evaluateRecall(payload: {
@@ -179,7 +207,11 @@ export async function analyzeSpeech(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  return parseJsonResponse<SpeechAnalysisResponse>(res, "Failed to analyze speech");
+  const data = await parseJsonResponse<SpeechAnalysisResponse>(res, "Failed to analyze speech");
+  if (!data?.scores || !Array.isArray(data?.upgrades)) {
+    throw new Error("Incomplete speech analysis returned. Please try again.");
+  }
+  return data;
 }
 
 export async function generateDialogue(payload: {
@@ -193,7 +225,11 @@ export async function generateDialogue(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  return parseJsonResponse<GeneratedDialogue>(res, "Failed to generate conversation scene");
+  const data = await parseJsonResponse<GeneratedDialogue>(res, "Failed to generate conversation scene");
+  if (!Array.isArray(data?.turns) || data.turns.length === 0) {
+    throw new Error("Incomplete dialogue returned. Please try again.");
+  }
+  return data;
 }
 
 export async function evaluateRoleplayTurn(payload: {

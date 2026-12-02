@@ -298,7 +298,7 @@ export const ActiveGymTab: React.FC<ActiveGymTabProps> = ({
                   </div>
 
                   <div className="space-y-2.5">
-                    {challenge.options.map((opt) => {
+                    {(Array.isArray(challenge.options) ? challenge.options : []).map((opt) => {
                       const picked = selectedOptionId === opt.id;
                       const answered = selectedOptionId !== null;
                       return (

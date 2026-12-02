@@ -794,6 +794,12 @@ Return ONLY a raw JSON object (no markdown fences) with:
         };
       });
 
+      if (variants.length === 0) {
+        return res.status(502).json({
+          error: "AI returned an incomplete response. Please click Upgrade again.",
+        });
+      }
+
       res.json({
         originalDiagnosis: String(parsed?.originalDiagnosis || ""),
         memoryPrompt: String(
@@ -1738,6 +1744,11 @@ Return ONLY raw JSON:
         fallback: true,
       });
     }
+  });
+
+  // Ensure unknown /api/* routes always return JSON 404 rather than Vite/SPA HTML
+  app.all("/api/*", (_req, res) => {
+    res.status(404).json({ error: "API endpoint not found." });
   });
 
   // Vite middleware for development or static dist/ in production
