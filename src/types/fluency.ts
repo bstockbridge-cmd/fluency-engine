@@ -146,7 +146,9 @@ export interface PragmaticFitOption {
 
 export interface PragmaticFitChallenge {
   mode: "pragmatic-fit";
+  setting?: string;
   scenario: string;
+  theySay?: string;
   promptQuestion: string;
   options: PragmaticFitOption[];
 }

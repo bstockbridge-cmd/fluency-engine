@@ -164,6 +164,7 @@ export async function fetchGymChallenge(payload: {
   mode: "pragmatic-fit" | "context-cloze";
   phrase: PhraseEntry;
   model?: string;
+  recentSettings?: string[];
 }): Promise<GymChallenge> {
   const res = await fetch("/api/gym-challenge", {
     method: "POST",

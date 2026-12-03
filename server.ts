@@ -1609,25 +1609,52 @@ Return ONLY a raw JSON object (no markdown fences) with:
     }
 
     try {
-      const { mode = "pragmatic-fit", phrase, model } = req.body;
+      const { mode = "pragmatic-fit", phrase, model, recentSettings = [] } = req.body;
       if (!phrase || !phrase.target) {
         return res.status(400).json({ error: "Missing phrase data for drill" });
       }
 
-      if (mode === "context-cloze") {
-        const coreHint = phrase.coreChunk || phrase.target;
-        const prompt = `Create a fresh, realistic everyday, school, or workplace sentence (matching the register and topic of the phrase, and DIFFERENT from the learner's original wording) that naturally uses the core expression from:
-Target Phrase: "${phrase.target}"
-Core Chunk: "${coreHint}"
-Register: ${phrase.formality || "Professional"}, ${phrase.directness || "Neutral"}
+      const recentList = Array.isArray(recentSettings)
+        ? recentSettings
+            .map((s) => (typeof s === "string" ? s.trim() : ""))
+            .filter(Boolean)
+            .slice(0, 8)
+        : [];
+      const avoidLine = recentList.length > 0 ? `Avoid repeating these recent settings: ${recentList.join(", ")}.` : "";
 
-Use gender-neutral names if any name is mentioned (e.g. Alex, Jordan, Sam, Taylor).
-Replace ONLY the core idiom/expression in that new sentence with "_____" so the learner must recall the pattern in a new context.
+      const originalThought = String(phrase.original || "").trim();
+      const targetPhrase = String(phrase.target || "").trim();
+      const coreHint = String(phrase.coreChunk || phrase.target || "").trim();
+      const intent = String(phrase.intent || "").trim();
+      const socialSubtext = String(phrase.socialSubtext || "").trim();
+      const notes = String(phrase.notes || "").trim();
+      const anchor = String(phrase.anchor || "").trim();
+      const registerLabel = String(phrase.registerLabel || "").trim();
+      const formality = String(phrase.formality || "Conversational").trim();
+      const directness = String(phrase.directness || "Neutral").trim();
+
+      if (mode === "context-cloze") {
+        const prompt = `Create ONE fresh, realistic everyday, school, or workplace sentence that fits the exact meaning and social tone of the target phrase below (DIFFERENT from the learner's original wording) and naturally uses its core chunk.
+
+Target Native Phrase: "${targetPhrase}"
+Core Chunk to test: "${coreHint}"
+${originalThought ? `Original thought: "${originalThought}"` : ""}
+${intent ? `Communicative intent: ${intent}` : ""}
+${socialSubtext ? `Social nuance: ${socialSubtext}` : ""}
+${anchor ? `Learner memory anchor (use only as thematic inspiration if helpful, do not copy verbatim): "${anchor}"` : ""}
+Register: ${registerLabel ? `${registerLabel} · ` : ""}${formality}, ${directness}
+${avoidLine}
+
+Rules:
+- Match the actual topic and domain of the phrase (friends/family hangout, coffee shop, texting, classroom/study group, hobby/errand, or work ONLY if the phrase is clearly work-related).
+- NEVER use corporate meeting clichés ("weekly briefing", "quarterly planning meeting", "department meeting") or default names ("Alex", "Jordan", "Sam"). Prefer "I", "you", "we", or natural relationship nouns ("my roommate", "a friend", "our coach", "a classmate"). Strictly gender-neutral (no he/she/him/her/his/hers).
+- Replace ONLY the core idiom/expression in that new sentence with "_____" so the learner recalls the pattern from context.
+
 Return ONLY raw JSON:
-- "setting": 2-4 word context label matching the phrase's domain (e.g. "Weekend Trip Plan", "Group Project Chat", or "Team Check-in")
+- "setting": 2-4 word context label matching the domain (e.g. "Weekend Trip Plan", "Roommate Kitchen Chat", "Study Group Debate")
 - "sentenceWithBlank": the fresh sentence containing "_____"
 - "answerChunk": the exact words that fill the blank (concise 2-6 word chunk)
-- "hint": a short 3-6 word semantic hint (NOT giving away the answer words)
+- "hint": a short 3-6 word semantic hint (do NOT reveal the answer words)
 - "fullSentence": the complete sentence with the blank filled in`;
 
         const { content } = await runChatCompletion({
@@ -1637,34 +1664,68 @@ Return ONLY raw JSON:
             { role: "system", content: "You design C1/C2 pattern-transfer cloze drills. Output raw JSON only." },
             { role: "user", content: prompt },
           ],
-          temperature: 0.7,
+          temperature: 0.8,
         });
 
         const parsed = extractJson<any>(content);
+        const answerChunk = String(parsed?.answerChunk || coreHint).trim() || coreHint;
+        const fullSentence = String(parsed?.fullSentence || targetPhrase).trim() || targetPhrase;
+        let sentenceWithBlank = String(parsed?.sentenceWithBlank || "")
+          .replace(/_{3,}/g, "_____")
+          .trim();
+
+        if (!sentenceWithBlank.includes("_____")) {
+          const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const chunkCandidates = [answerChunk, coreHint].filter(Boolean);
+          let replaced = "";
+          for (const cand of chunkCandidates) {
+            const re = new RegExp(escapeRegex(cand), "i");
+            if (re.test(fullSentence)) {
+              replaced = fullSentence.replace(re, "_____");
+              break;
+            }
+          }
+          sentenceWithBlank = replaced || sentenceWithBlank || fullSentence;
+        }
+
         return res.json({
           mode: "context-cloze",
-          setting: String(parsed?.setting || "Real-World Transfer"),
-          sentenceWithBlank: String(parsed?.sentenceWithBlank || ""),
-          answerChunk: String(parsed?.answerChunk || coreHint),
-          hint: String(parsed?.hint || "Think of the idiomatic chunk"),
-          fullSentence: String(parsed?.fullSentence || phrase.target),
+          setting: String(parsed?.setting || "Real-World Transfer").trim(),
+          sentenceWithBlank,
+          answerChunk,
+          hint: String(parsed?.hint || "Think of the idiomatic chunk").trim(),
+          fullSentence,
         });
       }
 
       // Default: pragmatic-fit
-      const prompt = `Create a realistic 2-sentence mini-scenario matching the phrase's register and topic (Casual -> everyday friends, family, or social life; Formal/Professional -> school, community, or workplace; use ONLY gender-neutral names like Alex, Jordan, Sam, Taylor and no gendered pronouns) where the best response uses the target C1/C2 phrase:
-Original blunt thought: "${phrase.original || ""}"
-Target Native Phrase: "${phrase.target}"
-Register: ${phrase.formality || "Professional"} · ${phrase.directness || "Neutral"}
+      const prompt = `Design a vivid, natural Pragmatic Fit micro-drill tailored specifically to the meaning and social nuance of this phrase:
 
-Create 3 candidate responses for the learner to choose between:
-1. BEST CHOICE: Natural, emotionally intelligent C1/C2 response matching the Target Native Phrase's register.
-2. DISTRACTOR A (Too Blunt / Literal): Sounds awkward, defensive, or non-native.
-3. DISTRACTOR B (Overly Stiff / Clumsy): Sounds robotic, pompous, or wrong for the social context.
+Target Native Phrase: "${targetPhrase}"
+Core Chunk: "${coreHint}"
+${originalThought ? `Original blunt/literal thought: "${originalThought}"` : ""}
+${intent ? `Communicative intent: ${intent}` : ""}
+${socialSubtext ? `Social subtext: ${socialSubtext}` : ""}
+${notes ? `Coaching note: ${notes}` : ""}
+${anchor ? `Learner personal anchor (thematic inspiration only, do not copy verbatim): "${anchor}"` : ""}
+Register: ${registerLabel ? `${registerLabel} · ` : ""}${formality} · ${directness}
+${avoidLine}
+
+CRITICAL RULES:
+1. CONTENT-FIRST MATCHING: Build the situation directly around what the Target Native Phrase actually says and means. Do NOT turn an everyday comment, plan change, story, or observation into a disagreement or generic office announcement unless the phrase itself is specifically about disagreeing.
+2. NATURAL DOMAIN VARIETY (NO CLICHÉS): Pick the most fitting real-life setting for THIS phrase (e.g. texting a friend, coffee shop catch-up, family dinner, classroom or study group, roommate chat, hobby/club, travel or store counter — use a workplace setting ONLY if the phrase itself clearly belongs at work). NEVER use "weekly briefing", "quarterly planning meeting", "department meeting", or "cross-departmental initiative" unless the phrase is explicitly about corporate planning.
+3. 2ND-PERSON ("YOU") + NO BOILERPLATE NAMES: Write the scenario from the learner's perspective ("You..."). Refer to the other person naturally ("a close friend", "your roommate", "a classmate", "your cousin", "a teammate", "someone in your club") instead of repeating "Alex", "Jordan", or "Sam". Keep everything strictly gender-neutral (no he/she/him/her/his/hers).
+4. DIRECT CONVERSATIONAL CUE: Include "theySay" — a realistic 1-sentence line the other person just said or texted TO YOU that sets up your reply (use "" only if you are clearly initiating out of the blue).
+5. 3 MEANING-ALIGNED OPTIONS: Every option must directly respond to "theySay" (and the scenario) with the SAME underlying message, differing ONLY in pragmatics & tone:
+   - bestOption: Natural C1/C2 reply that fits this exact moment and uses the Target Native Phrase (or cleanly weaves in its exact Core Chunk & register).
+   - bluntOption: Same intended message, but noticeably too blunt, literal, abrupt, or awkward (draw on Original thought if provided).
+   - stiffOption: Same intended message, but overly stiff, textbook, robotic, or mismatched for the social setting.
 
 Return ONLY raw JSON:
-- "scenario": 2-sentence realistic situation description
-- "promptQuestion": e.g. "Which response lands best here?"
+- "setting": 2-5 word evocative setting label (e.g. "Saturday Coffee Catch-Up", "Group Project Chat", "Kitchen Counter Chat")
+- "scenario": 1-2 crisp 2nd-person sentences putting "you" in the moment
+- "theySay": 1 realistic quote the other person just said/texted to you (without outer quotation marks), or "" if unprompted
+- "promptQuestion": concise question matching the phrase's intent (e.g. "How do you let them know warmly?")
 - "bestOption": { "text": string, "toneTag": string, "feedback": string }
 - "bluntOption": { "text": string, "toneTag": string, "feedback": string }
 - "stiffOption": { "text": string, "toneTag": string, "feedback": string }`;
@@ -1673,34 +1734,46 @@ Return ONLY raw JSON:
         groq,
         model,
         messages: [
-          { role: "system", content: "You design C1/C2 pragmatic judgment drills. Output raw JSON only." },
+          {
+            role: "system",
+            content:
+              "You design C1/C2 pragmatic judgment drills anchored in real everyday, school, social, and occasional work moments. Output raw JSON only.",
+          },
           { role: "user", content: prompt },
         ],
-        temperature: 0.7,
+        temperature: 0.85,
       });
 
       const parsed = extractJson<any>(content);
       const rawOptions = [
         {
           id: "best",
-          text: String(parsed?.bestOption?.text || phrase.target),
+          text: String(parsed?.bestOption?.text || targetPhrase).trim(),
           isBest: true,
-          toneTag: String(parsed?.bestOption?.toneTag || "Natural C1/C2 Fit"),
-          feedback: String(parsed?.bestOption?.feedback || "Spot-on social register and natural rhythm."),
+          toneTag: String(parsed?.bestOption?.toneTag || "Natural C1/C2 Fit").trim(),
+          feedback: String(
+            parsed?.bestOption?.feedback || "Matches the social register smoothly and sounds effortless."
+          ).trim(),
         },
         {
           id: "blunt",
-          text: String(parsed?.bluntOption?.text || phrase.original || "I disagree with this."),
+          text: String(parsed?.bluntOption?.text || originalThought || targetPhrase).trim(),
           isBest: false,
-          toneTag: String(parsed?.bluntOption?.toneTag || "Too Blunt / Direct"),
-          feedback: String(parsed?.bluntOption?.feedback || "Technically clear, but risks sounding abrupt or defensive."),
+          toneTag: String(parsed?.bluntOption?.toneTag || "Too Blunt / Literal").trim(),
+          feedback: String(
+            parsed?.bluntOption?.feedback || "Gets the basic point across, but sounds abrupt or unpolished in the moment."
+          ).trim(),
         },
         {
           id: "stiff",
-          text: String(parsed?.stiffOption?.text || "I hereby submit my formal disagreement regarding this matter."),
+          text: String(
+            parsed?.stiffOption?.text || `To be completely transparent regarding this matter: ${originalThought || targetPhrase}`
+          ).trim(),
           isBest: false,
-          toneTag: String(parsed?.stiffOption?.toneTag || "Overly Stiff"),
-          feedback: String(parsed?.stiffOption?.feedback || "Feels textbook or robotic for a live conversation."),
+          toneTag: String(parsed?.stiffOption?.toneTag || "Overly Stiff").trim(),
+          feedback: String(
+            parsed?.stiffOption?.feedback || "Feels overly formal or textbook for how people actually talk here."
+          ).trim(),
         },
       ];
 
@@ -1712,8 +1785,12 @@ Return ONLY raw JSON:
 
       return res.json({
         mode: "pragmatic-fit",
-        scenario: String(parsed?.scenario || "A colleague proposes a plan you know has a major flaw."),
-        promptQuestion: String(parsed?.promptQuestion || "Which response fits best?"),
+        setting: String(parsed?.setting || "Real-Life Moment").trim(),
+        scenario: String(
+          parsed?.scenario || "You are chatting with someone and want to express this thought naturally in the right tone."
+        ).trim(),
+        theySay: typeof parsed?.theySay === "string" ? parsed.theySay.trim() : "",
+        promptQuestion: String(parsed?.promptQuestion || "Which reply lands best here?").trim(),
         options: rawOptions,
       });
     } catch (error: any) {
