@@ -88,7 +88,14 @@ function isGeminiConfigured(): boolean {
 
 function getGeminiClient(): GoogleGenAI | null {
   if (!isGeminiConfigured()) return null;
-  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY!.trim() });
+  return new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY!.trim(),
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
+    },
+  });
 }
 
 function stripThinkTags(text: string): string {
@@ -1006,9 +1013,37 @@ async function synthesizeMultiSpeakerGeminiDialogue(
   throw lastError || new Error("All Gemini multi-speaker TTS models failed.");
 }
 
+function resolveServerBind(): { port: number; host: string } {
+  let cliPort: number | undefined;
+  let cliHost: string | undefined;
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--port" && args[i + 1]) {
+      cliPort = Number(args[++i]);
+    } else if (arg.startsWith("--port=")) {
+      cliPort = Number(arg.slice("--port=".length));
+    } else if (arg === "--host" && args[i + 1]) {
+      cliHost = args[++i];
+    } else if (arg.startsWith("--host=")) {
+      cliHost = arg.slice("--host=".length);
+    }
+  }
+
+  const envPort = Number(process.env.PORT);
+  const port =
+    cliPort && Number.isFinite(cliPort) && cliPort > 0
+      ? cliPort
+      : envPort && Number.isFinite(envPort) && envPort > 0
+        ? envPort
+        : 3000;
+  const host = cliHost && cliHost.trim() ? cliHost.trim() : "0.0.0.0";
+  return { port, host };
+}
+
 async function startServer() {
   const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
+  const { port: PORT, host: HOST } = resolveServerBind();
 
   app.use(express.json({ limit: "15mb" }));
 
@@ -2216,17 +2251,20 @@ Return ONLY raw JSON:
 
   const httpServer = http.createServer(app);
   const disableHmr = process.env.DISABLE_HMR === "true" || Boolean(process.env.K_SERVICE);
+  let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
 
   // Vite middleware for development or static dist/ in production
   if (process.env.NODE_ENV !== "production") {
-    const vite = await createViteServer({
+    viteServer = await createViteServer({
       server: {
         middlewareMode: true,
         hmr: disableHmr ? false : { server: httpServer },
+        ws: disableHmr ? false : undefined,
+        watch: disableHmr ? null : undefined,
       },
       appType: "spa",
     });
-    app.use(vite.middlewares);
+    app.use(viteServer.middlewares);
   } else {
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
@@ -2235,9 +2273,32 @@ Return ONLY raw JSON:
     });
   }
 
-  httpServer.listen(PORT, "0.0.0.0", () => {
+  httpServer.on("error", (err) => {
+    console.error(`HTTP server error on ${HOST}:${PORT}:`, err);
+    process.exit(1);
+  });
+
+  httpServer.listen(PORT, HOST, () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
+
+  const shutdown = async () => {
+    try {
+      if (viteServer) {
+        await viteServer.close();
+      }
+    } catch {
+      // ignore close errors on shutdown
+    }
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error("Failed to start server:", err);
+  process.exit(1);
+});
